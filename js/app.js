@@ -38,6 +38,12 @@ const ui = {
 };
 const undoStack = [], redoStack = [];
 
+/** Screen-pixel tolerance, roomier for fingers than for a mouse. */
+const T = px => px * (ui.touch ? 2.2 : 1);
+const snapOn = () => prefs.snap && !ui.alt;
+const angleLock = () => ui.shift || ui.angleLock;
+const phoneLayout = matchMedia('(max-width: 900px)');
+
 function loadJSON(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } }
 const savePrefs = () => saveJSON(PREFS_KEY, prefs);
@@ -204,9 +210,9 @@ function snapPoint(raw, opts = {}) {
   const exclude = opts.exclude || new Set();
   const px = 1 / view.scale;
   const step = gridInfo().minor;
-  const snapping = prefs.snap && !ui.alt;
+  const snapping = snapOn();
 
-  if (opts.from && ui.shift) {
+  if (opts.from && angleLock()) {
     const d = sub(raw, opts.from);
     let a = Math.atan2(d.y, d.x);
     a = Math.round(a / rad(15)) * rad(15);
@@ -220,7 +226,7 @@ function snapPoint(raw, opts = {}) {
   const walls = Object.values(doc.walls).filter(w => !exclude.has(w.a) && !exclude.has(w.b));
   const faceCorners = [];
   for (const w of walls) for (const f of [faces[w.id].plus, faces[w.id].minus]) faceCorners.push(f[0], f[1]);
-  let best = null, bd = 10 * px;
+  let best = null, bd = T(10) * px;
   const consider = (p, type, extra) => { const d = dist(p, raw); if (d <= bd) { bd = d; best = { x: p.x, y: p.y, type, ...extra }; } };
   for (const p of opts.extra || []) consider(p, 'vertex', { pending: true });
   if (best) return best;
@@ -228,10 +234,10 @@ function snapPoint(raw, opts = {}) {
   const centersFirst = !opts.preferFaces;
   if (centersFirst) for (const v of Object.values(doc.vertices)) if (!exclude.has(v.id)) consider(v, 'vertex', { id: v.id });
   if (best) return best;
-  bd = 8 * px;
+  bd = T(8) * px;
   for (const c of faceCorners) consider(c, 'corner');
   if (best) return best;
-  if (!centersFirst) { bd = 8 * px; for (const v of Object.values(doc.vertices)) if (!exclude.has(v.id)) consider(v, 'vertex', { id: v.id }); }
+  if (!centersFirst) { bd = T(8) * px; for (const v of Object.values(doc.vertices)) if (!exclude.has(v.id)) consider(v, 'vertex', { id: v.id }); }
   if (opts.items) {
     for (const o of Object.values(doc.openings)) {
       const g = M.openingGeom(doc, o);
@@ -243,10 +249,10 @@ function snapPoint(raw, opts = {}) {
   if (best) return best;
 
   const alignTo = [...Object.values(doc.vertices).filter(v => !exclude.has(v.id)), ...faceCorners, ...(opts.extra || [])];
-  const tol = 6 * px;
+  const tol = T(6) * px;
 
   if (!opts.noWall) {
-    bd = 8 * px;
+    bd = T(8) * px;
     let seg = null;
     for (const w of walls) {
       const A = doc.vertices[w.a], B = doc.vertices[w.b];
@@ -305,29 +311,29 @@ function hitTest(sx, sy) {
   if (sel?.type === 'opening' && doc.openings[sel.id]) {
     const g = M.openingGeom(doc, doc.openings[sel.id]);
     if (g) {
-      if (dist(toScreen(g.p1), sp) < 8) return { type: 'opening', id: sel.id, handle: 1 };
-      if (dist(toScreen(g.p2), sp) < 8) return { type: 'opening', id: sel.id, handle: 2 };
+      if (dist(toScreen(g.p1), sp) < T(9)) return { type: 'opening', id: sel.id, handle: 1 };
+      if (dist(toScreen(g.p2), sp) < T(9)) return { type: 'opening', id: sel.id, handle: 2 };
     }
   }
   if (sel?.type === 'stair' && doc.stairs[sel.id]) {
-    if (dist(toScreen(stairRotateHandle(doc.stairs[sel.id])), sp) < 9) return { type: 'stair', id: sel.id, handle: 'rotate' };
+    if (dist(toScreen(stairRotateHandle(doc.stairs[sel.id])), sp) < T(10)) return { type: 'stair', id: sel.id, handle: 'rotate' };
   }
 
-  const v = M.vertexNear(doc, p, 7 * px);
+  const v = M.vertexNear(doc, p, T(7) * px);
   if (v) return { type: 'vertex', id: v.id };
 
   for (const o of Object.values(doc.openings)) {
     const g = M.openingGeom(doc, o);
     if (!g) continue;
     const along = dot(sub(p, g.A), g.d), across = dot(sub(p, g.A), g.n);
-    if (Math.abs(along - g.s) <= g.width / 2 && Math.abs(across) <= Math.max(g.h, 6 * px)) return { type: 'opening', id: o.id };
+    if (Math.abs(along - g.s) <= g.width / 2 && Math.abs(across) <= Math.max(g.h, T(6) * px)) return { type: 'opening', id: o.id };
   }
   for (const st of Object.values(doc.stairs)) if (pointInPolygon(p, M.stairGeom(st).corners)) return { type: 'stair', id: st.id };
 
   let best = null, bd = Infinity;
   for (const w of Object.values(doc.walls)) {
     const pr = projectToSegment(p, doc.vertices[w.a], doc.vertices[w.b]);
-    const tol = Math.max(w.thickness / 2, 5 * px);
+    const tol = Math.max(w.thickness / 2, T(5) * px);
     if (pr.d <= tol && pr.d < bd) { bd = pr.d; best = { type: 'wall', id: w.id }; }
   }
   if (best) return best;
@@ -448,7 +454,29 @@ function draw() {
 
   drawToolPreview(G);
   drawTape();
+  if (ui.loupe) drawLoupe(ui.loupe);
+  updateDrawBar();
   document.getElementById('emptyHint').hidden = Object.keys(doc.vertices).length > 0 || Object.keys(doc.stairs).length > 0 || !!ui.draw;
+}
+
+/** Magnifier above the finger so you can see exactly where a point will land. */
+function drawLoupe(p) {
+  const r = 54, zoom = 2;
+  let cx = Math.min(W - r - 6, Math.max(r + 6, p.x)), cy = p.y - 110;
+  if (cy - r < 6) cy = p.y + 110;
+  const src = r / zoom;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.closePath();
+  ctx.fillStyle = COLORS.bg; ctx.fill();
+  ctx.clip();
+  ctx.drawImage(canvas, (p.x - src) * DPR, (p.y - src) * DPR, src * 2 * DPR, src * 2 * DPR, cx - r, cy - r, r * 2, r * 2);
+  ctx.restore();
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.lineWidth = 2; ctx.strokeStyle = COLORS.accent; ctx.stroke();
+  ctx.strokeStyle = COLORS.guide; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx - 8, cy); ctx.lineTo(cx + 8, cy); ctx.moveTo(cx, cy - 8); ctx.lineTo(cx, cy + 8); ctx.stroke();
+  ctx.restore();
 }
 
 function pathPoly(pts) {
@@ -720,7 +748,7 @@ function drawToolPreview(G) {
         pill(`${formatLen(len, prefs.units)}  ·  ${Math.round(ang * 10) / 10}°`, (a.x + c.x) / 2, (a.y + c.y) / 2 - 16, 0, ACCENT_PILL);
       }
       for (const p of pts) dot5(toScreen(p), '#fff', COLORS.accent);
-      if (d.kind === 'poly' && pts.length >= 3 && dist(toScreen(pts[0]), toScreen(cur)) < 10) {
+      if (d.kind === 'poly' && pts.length >= 3 && dist(toScreen(pts[0]), toScreen(cur)) < T(10)) {
         const f = toScreen(pts[0]);
         ctx.beginPath(); ctx.arc(f.x, f.y, 9, 0, Math.PI * 2); ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 2; ctx.stroke();
       }
@@ -831,10 +859,21 @@ const HINTS = {
   stair: 'Drag in the direction you walk up to draw a staircase, or click to drop a standard one.',
   tape: 'Click two points to measure between them. It snaps to corners, wall faces, doors, windows and stairs. Esc clears.',
 };
+const TOUCH_HINTS = {
+  select: 'Tap something to select it, then drag it to move. One finger moves the view; pinch to zoom.',
+  pan: 'Drag to move around. Pinch to zoom.',
+  rect: 'Drag out a room with one finger, or tap two corners. “Size…” lets you type exact measurements.',
+  poly: 'Slide to aim, lift to place each corner. Tap the first corner or “Finish” to close the room.',
+  wall: 'Slide to aim, lift to place each end. Tap “Done” to stop.',
+  split: 'Slide along a wall and lift where you want to split it.',
+  door: 'Slide along a wall and lift to place the door.',
+  window: 'Slide along a wall and lift to place the window.',
+  opening: 'Slide along a wall and lift to place the opening.',
+  stair: 'Drag in the direction you walk up, or tap to drop a standard staircase.',
+  tape: 'Drag from one point to another, or tap two points.',
+};
 const insideMode = () => doc.settings.drawBy === 'inside';
 const DRAW_TOOLS = ['rect', 'poly', 'wall', 'split', 'door', 'window', 'opening', 'stair', 'tape'];
-const VIEW_ONLY = matchMedia('(max-width: 900px), (pointer: coarse) and (hover: none)');
-VIEW_ONLY.addEventListener?.('change', () => updateChrome());
 
 function setTool(t) {
   cancelDraw();
@@ -844,12 +883,16 @@ function setTool(t) {
   document.querySelectorAll('.tool').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
   updateCursor();
   updateChrome();
+  updateDrawBar();
+  if (phoneLayout.matches && t !== 'select') { closeSheet(); showTip(TOUCH_HINTS[t] || HINTS[t]); }
+  else document.getElementById('tip').classList.remove('show');
   render();
 }
 
 function cancelDraw() {
   ui.draw = null;
   hideLenInput();
+  updateDrawBar();
 }
 
 function updateCursor() {
@@ -906,15 +949,15 @@ function stairFromDrag(a, b) {
 
 /** Door/window ghost on the wall under the cursor. */
 function placementAt(raw, type, width) {
-  const near = M.wallNear(doc, raw, Math.max(16 / view.scale, 6));
+  const near = M.wallNear(doc, raw, Math.max(T(16) / view.scale, 6));
   if (!near) return null;
   const w = near.wall;
   const L = M.wallLength(doc, w);
   let along = near.t * L;
-  if (prefs.snap && !ui.alt) {
+  if (snapOn()) {
     const step = gridInfo().minor;
     along = Math.round(along / step) * step;
-    if (Math.abs(near.t * L - L / 2) < 10 / view.scale) along = L / 2;
+    if (Math.abs(near.t * L - L / 2) < T(10) / view.scale) along = L / 2;
   }
   const def = M.OPENING_DEFAULTS[type];
   const swingSide = roomSideOfWall(w) || 1;
@@ -922,48 +965,17 @@ function placementAt(raw, type, width) {
 }
 
 // ---------------------------------------------------------------- pointer input
+// Mouse: hover shows previews, a click acts.
+// Touch: one finger aims (with a magnifier) and lifting the finger acts; two fingers pan and zoom.
 const touches = new Map();
 let pinch = null;
+const AIM_TOOLS = ['poly', 'wall', 'split', 'door', 'window', 'opening'];
 
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
-canvas.addEventListener('pointerdown', e => {
-  canvas.focus();
-  const sx = e.offsetX, sy = e.offsetY;
-  ui.alt = e.altKey; ui.shift = e.shiftKey;
-
-  if (e.pointerType === 'touch') {
-    canvas.setPointerCapture(e.pointerId);
-    touches.set(e.pointerId, { x: sx, y: sy });
-    if (touches.size === 2) {
-      const [p, q] = [...touches.values()];
-      pinch = { d: dist(p, q), mid: { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 } };
-    }
-    return;
-  }
-
-  if (e.button === 1 || e.button === 2 || (e.button === 0 && (ui.space || ui.tool === 'pan'))) {
-    e.preventDefault();
-    ui.pan = { sx, sy, cx: view.cx, cy: view.cy };
-    canvas.setPointerCapture(e.pointerId);
-    updateCursor();
-    return;
-  }
-  if (e.button !== 0) return;
-  canvas.setPointerCapture(e.pointerId);
-  const raw = toWorld(sx, sy);
+/** What a click (mouse) or a lifted finger (touch) does with the current tool. */
+function toolClick(raw, sx, sy) {
   const tool = ui.tool;
-
-  if (tool === 'select') {
-    const hit = hitTest(sx, sy);
-    ui.selection = hit ? { type: hit.type, id: hit.id } : null;
-    hideLenInput();
-    if (hit) startDrag(hit, raw, sx, sy);
-    buildPanel();
-    render();
-    return;
-  }
-
   if (tool === 'split') {
     if (ui.splitAt) {
       const before = snapshot();
@@ -974,16 +986,106 @@ canvas.addEventListener('pointerdown', e => {
     }
     return;
   }
-
   if (['door', 'window', 'opening'].includes(tool)) {
     const g = placementAt(raw, tool);
-    if (!g) { flash('Doors and windows go on a wall. Click on a wall.'); return; }
+    if (!g) { flash('Doors and windows go on a wall. Tap or click on a wall.'); return; }
     const before = snapshot();
     const { id, type, wall, offset, ...props } = g;
     const oid = M.addOpening(doc, type, wall, offset, props);
     ui.selection = { type: 'opening', id: oid };
     ui.place = null;
     commit(before);
+    return;
+  }
+  if (tool === 'rect') {
+    const s = snapPoint(raw, { preferFaces: insideMode(), extra: ui.draw ? [ui.draw.start] : [] });
+    if (!ui.draw) ui.draw = { kind: 'rect', start: { x: s.x, y: s.y }, cursor: { x: s.x, y: s.y }, downAt: { sx, sy } };
+    else finishRect(ui.draw.start, { x: s.x, y: s.y });
+    render();
+    return;
+  }
+  if (tool === 'poly') {
+    const pts = ui.draw?.points || [];
+    const s = snapPoint(raw, { from: pts[pts.length - 1], extra: pts, preferFaces: insideMode() });
+    const p = { x: s.x, y: s.y };
+    if (!ui.draw) { ui.draw = { kind: 'poly', points: [p], cursor: p }; render(); updateDrawBar(); return; }
+    if (pts.length >= 3 && dist(toScreen(pts[0]), toScreen(p)) < T(10)) { finishPoly(pts); return; }
+    if (dist(toScreen(pts[pts.length - 1]), toScreen(p)) < T(4)) { if (pts.length >= 3) finishPoly(pts); return; } // double-click
+    pts.push(p);
+    render(); updateDrawBar();
+    return;
+  }
+  if (tool === 'wall') {
+    const s = snapPoint(raw, { from: ui.draw?.start });
+    const p = { x: s.x, y: s.y };
+    if (!ui.draw) { ui.draw = { kind: 'wall', start: p, cursor: p, startVid: s.type === 'vertex' ? s.id : null }; render(); updateDrawBar(); return; }
+    if (dist(toScreen(ui.draw.start), toScreen(p)) < T(4)) { cancelDraw(); render(); return; } // double-click ends
+    addWallSegment(p);
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (document.activeElement !== lenInput) canvas.focus();
+  const sx = e.offsetX, sy = e.offsetY;
+  ui.alt = e.altKey; ui.shift = e.shiftKey;
+  const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
+  ui.touch = isTouch;
+  canvas.setPointerCapture(e.pointerId);
+
+  if (isTouch) {
+    touches.set(e.pointerId, { x: sx, y: sy });
+    if (touches.size === 2) {
+      // second finger: abandon whatever one finger was doing and pinch instead
+      if (ui.drag) { if (ui.drag.moved) doc = M.upgradeDoc(JSON.parse(ui.drag.before)); ui.drag = null; }
+      if (ui.draw?.kind === 'stair' || (ui.draw?.kind === 'rect' && ui.draw.downAt)) cancelDraw();
+      ui.aim = null; ui.pan = null; ui.loupe = null;
+      const [p, q] = [...touches.values()];
+      pinch = { d: dist(p, q), mid: { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 } };
+      render();
+      return;
+    }
+    if (touches.size > 2) return;
+  }
+
+  if (!isTouch && (e.button === 1 || e.button === 2 || (e.button === 0 && (ui.space || ui.tool === 'pan')))) {
+    e.preventDefault();
+    ui.pan = { sx, sy, cx: view.cx, cy: view.cy };
+    updateCursor();
+    return;
+  }
+  if (!isTouch && e.button !== 0) return;
+  const raw = toWorld(sx, sy);
+  ui.mouse = raw; ui.screen = { x: sx, y: sy };
+  const tool = ui.tool;
+
+  if (tool === 'pan') { ui.pan = { sx, sy, cx: view.cx, cy: view.cy }; return; }
+
+  if (tool === 'select') {
+    const hit = hitTest(sx, sy);
+    hideLenInput();
+    const sel = ui.selection;
+    const alreadySelected = hit && sel && sel.type === hit.type && sel.id === hit.id;
+    if (hit && (!isTouch || alreadySelected || hit.handle)) {
+      ui.selection = { type: hit.type, id: hit.id };
+      startDrag(hit, raw, sx, sy);
+      if (isTouch) openSheet();
+    } else if (isTouch) {
+      // One finger moves the view. A tap (no movement) selects what's under it, or clears the selection.
+      // Things only move once they're selected, so panning never drags a room by accident.
+      ui.pan = { sx, sy, cx: view.cx, cy: view.cy, tap: hit || 'clear' };
+      render();
+      return;
+    } else {
+      ui.selection = null;
+    }
+    buildPanel();
+    render();
+    return;
+  }
+
+  if (isTouch && (AIM_TOOLS.includes(tool) || (tool === 'rect' && ui.draw) || (tool === 'tape' && ui.tape?.live))) {
+    ui.aim = { sx, sy };
+    hoverUpdate(sx, sy, raw);
     return;
   }
 
@@ -993,7 +1095,6 @@ canvas.addEventListener('pointerdown', e => {
     render();
     return;
   }
-
   if (tool === 'tape') {
     const s = snapPoint(raw, { items: true, from: ui.tape?.live ? ui.tape.a : null });
     const p = { x: s.x, y: s.y };
@@ -1002,34 +1103,7 @@ canvas.addEventListener('pointerdown', e => {
     render();
     return;
   }
-
-  if (tool === 'rect') {
-    const s = snapPoint(raw, { preferFaces: insideMode(), extra: ui.draw ? [ui.draw.start] : [] });
-    if (!ui.draw) { ui.draw = { kind: 'rect', start: { x: s.x, y: s.y }, cursor: { x: s.x, y: s.y }, downAt: { sx, sy } }; }
-    else finishRect(ui.draw.start, { x: s.x, y: s.y });
-    render();
-    return;
-  }
-
-  if (tool === 'poly') {
-    const pts = ui.draw?.points || [];
-    const s = snapPoint(raw, { from: pts[pts.length - 1], extra: pts, preferFaces: insideMode() });
-    const p = { x: s.x, y: s.y };
-    if (!ui.draw) { ui.draw = { kind: 'poly', points: [p], cursor: p }; render(); return; }
-    if (pts.length >= 3 && dist(toScreen(pts[0]), toScreen(p)) < 10) { finishPoly(pts); return; }
-    if (dist(toScreen(pts[pts.length - 1]), toScreen(p)) < 4) { if (pts.length >= 3) finishPoly(pts); return; } // double-click
-    pts.push(p);
-    render();
-    return;
-  }
-
-  if (tool === 'wall') {
-    const s = snapPoint(raw, { from: ui.draw?.start });
-    const p = { x: s.x, y: s.y };
-    if (!ui.draw) { ui.draw = { kind: 'wall', start: p, cursor: p, startVid: s.type === 'vertex' ? s.id : null }; render(); return; }
-    if (dist(toScreen(ui.draw.start), toScreen(p)) < 4) { cancelDraw(); render(); return; } // double-click ends
-    addWallSegment(p);
-  }
+  toolClick(raw, sx, sy);
 });
 
 function startDrag(hit, raw, sx, sy) {
@@ -1053,22 +1127,22 @@ function startDrag(hit, raw, sx, sy) {
 canvas.addEventListener('pointermove', e => {
   const sx = e.offsetX, sy = e.offsetY;
   ui.alt = e.altKey; ui.shift = e.shiftKey;
+  const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
 
-  if (e.pointerType === 'touch') {
+  if (isTouch) {
     if (!touches.has(e.pointerId)) return;
     const prev = touches.get(e.pointerId);
     touches.set(e.pointerId, { x: sx, y: sy });
-    if (touches.size === 1) {
-      view.cx -= (sx - prev.x) / view.scale; view.cy -= (sy - prev.y) / view.scale;
-    } else if (touches.size === 2 && pinch) {
+    if (touches.size >= 2) {
+      if (!pinch) return;
       const [p, q] = [...touches.values()];
       const d = dist(p, q), mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
       view.cx -= (mid.x - pinch.mid.x) / view.scale; view.cy -= (mid.y - pinch.mid.y) / view.scale;
       zoomAt(d / pinch.d, mid.x, mid.y);
       pinch = { d, mid };
+      return;
     }
-    updateChrome(); persist(); render();
-    return;
+    void prev;
   }
 
   const raw = toWorld(sx, sy);
@@ -1076,15 +1150,25 @@ canvas.addEventListener('pointermove', e => {
   updateCoords(raw);
 
   if (ui.pan) {
+    if (Math.hypot(sx - ui.pan.sx, sy - ui.pan.sy) > (ui.touch ? 10 : 4)) ui.pan.moved = true;
+    if (!ui.pan.moved) return;
     view.cx = ui.pan.cx - (sx - ui.pan.sx) / view.scale;
     view.cy = ui.pan.cy - (sy - ui.pan.sy) / view.scale;
     persist(); render();
     return;
   }
-
-  if (ui.drag) { dragMove(raw, sx, sy); return; }
+  if (ui.drag) { dragMove(raw, sx, sy); updateLoupe(); return; }
+  if (isTouch && !ui.aim && !ui.draw && !ui.tape?.live) return; // finger resting with nothing to do
   hoverUpdate(sx, sy, raw);
+  updateLoupe();
 });
+
+/** On touch, show a magnifier above the finger while placing something precisely. */
+function updateLoupe() {
+  const precise = ui.aim || ui.draw?.downAt || (ui.tape?.live && ui.tape.downAt) ||
+    (ui.drag && ui.drag.moved && (ui.drag.hit.type === 'vertex' || ui.drag.hit.handle));
+  ui.loupe = ui.touch && precise && ui.screen ? { ...ui.screen } : null;
+}
 
 function hoverUpdate(sx, sy, raw) {
   const tool = ui.tool;
@@ -1096,15 +1180,15 @@ function hoverUpdate(sx, sy, raw) {
     return;
   }
   if (tool === 'split') {
-    const w = M.wallNear(doc, raw, Math.max(12 / view.scale, 1));
+    const w = M.wallNear(doc, raw, Math.max(T(12) / view.scale, 1));
     if (w) {
       const A = doc.vertices[w.wall.a], B = doc.vertices[w.wall.b];
       const L = dist(A, B);
       let along = w.t * L;
-      if (prefs.snap && !ui.alt) {
+      if (snapOn()) {
         const step = gridInfo().minor;
         along = Math.round(along / step) * step;
-        if (Math.abs(along - L / 2) < 8 / view.scale) along = L / 2;
+        if (Math.abs(along - L / 2) < T(8) / view.scale) along = L / 2;
       }
       const t = Math.min(0.98, Math.max(0.02, along / L));
       ui.splitAt = { wall: w.wall, t, point: { x: A.x + (B.x - A.x) * t, y: A.y + (B.y - A.y) * t } };
@@ -1140,10 +1224,10 @@ function hoverUpdate(sx, sy, raw) {
 
 function dragMove(raw, sx, sy) {
   const d = ui.drag;
-  if (!d.moved && Math.hypot(sx - d.sx, sy - d.sy) < 3) return;
+  if (!d.moved && Math.hypot(sx - d.sx, sy - d.sy) < (ui.touch ? 10 : 3)) return;
   d.moved = true;
   const step = gridInfo().minor;
-  const snapping = prefs.snap && !ui.alt;
+  const snapping = snapOn();
   const snapLen = v => (snapping ? Math.round(v / step) * step : v);
   const { hit } = d;
 
@@ -1155,7 +1239,7 @@ function dragMove(raw, sx, sy) {
     const w = doc.walls[hit.id];
     const { a, b } = d.orig;
     let delta;
-    if (ui.shift) {
+    if (angleLock()) {
       delta = sub(raw, d.start);
       delta = { x: snapLen(delta.x), y: snapLen(delta.y) };
     } else {
@@ -1172,7 +1256,6 @@ function dragMove(raw, sx, sy) {
   } else if (hit.type === 'opening') {
     const o = doc.openings[hit.id];
     if (hit.handle) {
-      // resize from one end, other end stays put
       const g = M.openingGeom(doc, o);
       const fixed = hit.handle === 1 ? d.orig.s + d.orig.width / 2 : d.orig.s - d.orig.width / 2;
       let along = dot(sub(raw, g.A), g.d);
@@ -1182,7 +1265,7 @@ function dragMove(raw, sx, sy) {
       o.width = width;
       o.offset = hit.handle === 1 ? fixed - width / 2 : fixed + width / 2;
     } else {
-      const near = M.wallNear(doc, raw, Math.max(30 / view.scale, 12));
+      const near = M.wallNear(doc, raw, Math.max(T(30) / view.scale, 12));
       if (near) {
         const w = near.wall;
         const L = M.wallLength(doc, w);
@@ -1207,13 +1290,35 @@ function dragMove(raw, sx, sy) {
   render();
 }
 
-canvas.addEventListener('pointerup', e => {
-  if (e.pointerType === 'touch') {
+function endPointer(e) {
+  const isTouch = e.pointerType === 'touch' || e.pointerType === 'pen';
+  if (isTouch) {
+    const had = touches.has(e.pointerId);
     touches.delete(e.pointerId);
-    if (touches.size < 2) pinch = null;
+    if (pinch) { if (touches.size < 2) pinch = null; return; } // finishing a pinch never edits
+    if (!had || touches.size > 0) return;
+  }
+  ui.loupe = null;
+  const sx = e.offsetX, sy = e.offsetY;
+
+  if (ui.pan) {
+    const tap = ui.pan.tap;
+    if (tap && !ui.pan.moved) {
+      if (tap === 'clear') { ui.selection = null; closeSheet(); }
+      else { ui.selection = { type: tap.type, id: tap.id }; openSheet(); }
+      buildPanel(); render();
+    }
+    ui.pan = null; updateCursor(); return;
+  }
+
+  if (ui.aim) {
+    ui.aim = null;
+    if (e.type === 'pointercancel') { render(); return; }
+    toolClick(toWorld(sx, sy), sx, sy);
+    if (isTouch) { ui.place = null; ui.splitAt = null; ui.snap = null; }
+    render();
     return;
   }
-  if (ui.pan) { ui.pan = null; updateCursor(); return; }
 
   if (ui.drag) {
     const d = ui.drag;
@@ -1234,12 +1339,12 @@ canvas.addEventListener('pointerup', e => {
     return;
   }
 
-  const moved = downAt => Math.hypot(e.offsetX - downAt.sx, e.offsetY - downAt.sy);
+  const moved = downAt => Math.hypot(sx - downAt.sx, sy - downAt.sy);
 
   if (ui.draw && ui.draw.kind === 'stair') {
     const d = ui.draw;
     const before = snapshot();
-    const props = moved(d.downAt) > 8 && dist(d.start, d.cursor) >= 24
+    const props = moved(d.downAt) > T(8) && dist(d.start, d.cursor) >= 24
       ? stairFromDrag(d.start, d.cursor)
       : { x: d.start.x, y: d.start.y };
     const sid = M.addStair(doc, props);
@@ -1247,24 +1352,29 @@ canvas.addEventListener('pointerup', e => {
     ui.selection = { type: 'stair', id: sid };
     commit(before);
     setTool('select');
+    openSheet(); buildPanel();
     return;
   }
 
   if (ui.tape?.live && ui.tape.downAt) {
-    if (moved(ui.tape.downAt) > 6) ui.tape.live = false;
+    if (moved(ui.tape.downAt) > T(6)) ui.tape.live = false;
     ui.tape.downAt = null;
     render();
   }
 
-  // rectangle: drag-release finishes; a click starts click-click mode
+  // rectangle: drag-release finishes; a click/tap starts click-click mode
   if (ui.draw && ui.draw.kind === 'rect' && ui.draw.downAt) {
     const m = moved(ui.draw.downAt);
     ui.draw.downAt = null;
-    if (m > 6) finishRect(ui.draw.start, ui.draw.cursor);
+    if (m > T(6)) finishRect(ui.draw.start, ui.draw.cursor);
+    else { render(); updateDrawBar(); }
   }
-});
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
 
-canvas.addEventListener('pointerleave', () => {
+canvas.addEventListener('pointerleave', e => {
+  if (e.pointerType !== 'mouse') return;
   if (ui.hover) { ui.hover = null; render(); }
   if (ui.splitAt || ui.place) { ui.splitAt = null; ui.place = null; render(); }
 });
@@ -1418,13 +1528,30 @@ function deleteSelection() {
 }
 
 // ---------------------------------------------------------------- chrome (top & status bars)
+/**
+ * Run fn on a tap or click. On touch screens it fires when the finger lifts (unless it moved, e.g. scrolling
+ * the tool strip), so a press is never lost if the browser skips the click event.
+ */
+function onTap(el, fn) {
+  let down = null, handledAt = 0;
+  el.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') down = { x: e.clientX, y: e.clientY, id: e.pointerId }; });
+  el.addEventListener('pointerup', e => {
+    if (!down || e.pointerId !== down.id) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    down = null;
+    if (moved < 10) { handledAt = Date.now(); fn(e); }
+  });
+  el.addEventListener('pointercancel', () => (down = null));
+  el.addEventListener('click', e => { if (Date.now() - handledAt < 800) return; fn(e); });
+}
+
 const undoBtn = document.getElementById('undoBtn'), redoBtn = document.getElementById('redoBtn');
-undoBtn.onclick = undo; redoBtn.onclick = redo;
-document.getElementById('zoomIn').onclick = () => zoomAt(1.25, W / 2, H / 2);
-document.getElementById('zoomOut').onclick = () => zoomAt(0.8, W / 2, H / 2);
-document.getElementById('zoomLabel').onclick = fitView;
-document.querySelectorAll('.tool').forEach(b => (b.onclick = () => setTool(b.dataset.tool)));
-document.querySelectorAll('[data-units]').forEach(b => (b.onclick = () => {
+onTap(undoBtn, undo); onTap(redoBtn, redo);
+onTap(document.getElementById('zoomIn'), () => zoomAt(1.25, W / 2, H / 2));
+onTap(document.getElementById('zoomOut'), () => zoomAt(0.8, W / 2, H / 2));
+onTap(document.getElementById('zoomLabel'), fitView);
+document.querySelectorAll('.tool').forEach(b => onTap(b, () => setTool(b.dataset.tool)));
+document.querySelectorAll('[data-units]').forEach(b => onTap(b, () => {
   prefs.units = b.dataset.units; savePrefs();
   updateChrome(); buildPanel(); render();
 }));
@@ -1434,7 +1561,7 @@ function updateChrome() {
   redoBtn.disabled = !redoStack.length;
   document.getElementById('zoomLabel').textContent = Math.round(view.scale / 2 * 100) + '%';
   document.querySelectorAll('[data-units]').forEach(b => b.classList.toggle('on', b.dataset.units === prefs.units));
-  if (!flashTimer) document.getElementById('hint').textContent = VIEW_ONLY.matches ? 'Viewing mode: drag to move around, pinch to zoom. Use a computer with a mouse to edit.' : HINTS[ui.tool];
+  if (!flashTimer) document.getElementById('hint').textContent = HINTS[ui.tool];
   const snapEl = document.getElementById('snapState');
   snapEl.innerHTML = !prefs.snap ? 'Snapping <b>off</b>' : ui.alt ? 'Snapping <b>paused</b> (Alt)' : 'Snapping <b>on</b> · hold <kbd>Alt</kbd> to turn off';
   const total = Q.totalArea(doc);
@@ -1444,6 +1571,7 @@ function updateChrome() {
 }
 let flashTimer = null;
 function flash(msg) {
+  if (phoneLayout.matches) showTip(msg, true);
   const el = document.getElementById('hint');
   el.textContent = msg; el.classList.add('flash');
   clearTimeout(flashTimer);
@@ -1525,10 +1653,106 @@ let lengthAnchor = 'start';
 
 function buildPanel() {
   const s = ui.selection;
-  if (!s) return panelPlan();
-  const item = collection(s.type)?.[s.id];
-  if (!item) return panelPlan();
-  ({ wall: panelWall, vertex: panelVertex, room: panelRoom, opening: panelOpening, stair: panelStair })[s.type](item);
+  const item = s && collection(s.type)?.[s.id];
+  if (!item) panelPlan();
+  else ({ wall: panelWall, vertex: panelVertex, room: panelRoom, opening: panelOpening, stair: panelStair })[s.type](item);
+  panel.insertAdjacentHTML('afterbegin', '<button class="sheet-grab" id="sheetGrab" aria-label="Shrink or expand"></button><button class="sheet-close" id="sheetClose" aria-label="Close">×</button>');
+  onTap(panel.querySelector('#sheetGrab'), () => panel.classList.toggle('mini'));
+  onTap(panel.querySelector('#sheetClose'), () => { ui.selection = null; closeSheet(); buildPanel(); render(); });
+}
+
+// On phones the properties panel is a sheet that slides up from the bottom.
+function openSheet() {
+  if (!phoneLayout.matches) return;
+  panel.classList.add('open');
+  panel.classList.remove('mini');
+  requestAnimationFrame(() => requestAnimationFrame(keepSelectionVisible));
+}
+function closeSheet() { panel.classList.remove('open', 'mini'); }
+
+/** Slide the plan so the selected item isn't hidden under the sheet. */
+function keepSelectionVisible() {
+  const s = ui.selection;
+  if (!s || !panel.classList.contains('open')) return;
+  let pts = [];
+  if (s.type === 'vertex' && doc.vertices[s.id]) pts = [doc.vertices[s.id]];
+  else if (s.type === 'wall' && doc.walls[s.id]) pts = [doc.vertices[doc.walls[s.id].a], doc.vertices[doc.walls[s.id].b]];
+  else if (s.type === 'room' && doc.rooms[s.id]) pts = M.roomPoints(doc, doc.rooms[s.id]);
+  else if (s.type === 'opening' && doc.openings[s.id]) { const g = M.openingGeom(doc, doc.openings[s.id]); if (g) pts = [g.p1, g.p2]; }
+  else if (s.type === 'stair' && doc.stairs[s.id]) pts = M.stairGeom(doc.stairs[s.id]).corners;
+  if (!pts.length) return;
+  const sheetTop = (panel.classList.contains('mini') ? panel.offsetTop + panel.offsetHeight - 64 : panel.offsetTop) - canvas.getBoundingClientRect().top; // layout position, ignores the slide-in animation
+  const visibleBottom = Math.max(80, sheetTop - 16);
+  const ys = pts.map(p => toScreen(p).y);
+  const lo = Math.min(...ys), hi = Math.max(...ys);
+  let shift = 0;
+  if (hi - lo > visibleBottom - 70) shift = lo - 70;           // tall item: show its top part
+  else if (hi > visibleBottom) shift = hi - visibleBottom;     // push it up above the sheet
+  else if (lo < 60) shift = lo - 60;
+  if (!shift) return;
+  const from = view.cy, to = view.cy + shift / view.scale, t0 = performance.now();
+  const step = now => {
+    const k = Math.min(1, (now - t0) / 220);
+    view.cy = from + (to - from) * (1 - Math.pow(1 - k, 3));
+    render();
+    if (k < 1) requestAnimationFrame(step); else persist();
+  };
+  requestAnimationFrame(step);
+}
+onTap(document.getElementById('planBtn'), () => {
+  if (panel.classList.contains('open') && !ui.selection) { closeSheet(); return; }
+  ui.selection = null; buildPanel(); openSheet(); render();
+});
+
+// ---------------------------------------------------------------- touch drawing bar & tips
+const drawBar = document.getElementById('drawBar');
+let drawBarKey = '';
+function updateDrawBar() {
+  const t = ui.tool, d = ui.draw;
+  const show = (phoneLayout.matches || ui.touch) && !['select', 'pan'].includes(t);
+  const key = [show, t, !!d, d?.points?.length, d?.start && 1, prefs.snap, ui.angleLock, !!ui.tape].join('|');
+  if (key === drawBarKey) return;
+  drawBarKey = key;
+  drawBar.hidden = !show;
+  if (!show) return;
+  const btn = (act, label, o = {}) => `<button data-act="${act}" class="${o.on ? 'on' : ''} ${o.primary ? 'primary' : ''}" ${o.disabled ? 'disabled' : ''}>${label}</button>`;
+  let h = '';
+  if (t === 'rect') h += btn('type', 'Size…', { disabled: !d });
+  if (t === 'poly' || t === 'wall') h += btn('type', 'Length…', { disabled: !d });
+  if (t === 'poly') h += btn('back', 'Back', { disabled: !d });
+  if (t === 'tape' && ui.tape) h += btn('clear', 'Clear');
+  if (['poly', 'rect', 'wall', 'stair', 'tape'].includes(t)) h += btn('angle', '15°', { on: ui.angleLock });
+  h += btn('snap', 'Snap', { on: prefs.snap });
+  if (d) h += btn('cancel', '✕');
+  h += btn('exit', t === 'poly' && d ? 'Finish' : 'Done', { primary: true, disabled: t === 'poly' && d && d.points.length < 3 });
+  drawBar.innerHTML = h;
+}
+onTap(drawBar, e => {
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  const d = ui.draw;
+  switch (b.dataset.act) {
+    case 'type': if (d) showLenInput(''); break;
+    case 'back': if (d?.kind === 'poly') { d.points.pop(); if (!d.points.length) cancelDraw(); } break;
+    case 'clear': ui.tape = null; break;
+    case 'angle': ui.angleLock = !ui.angleLock; break;
+    case 'snap': prefs.snap = !prefs.snap; savePrefs(); updateChrome(); break;
+    case 'cancel': cancelDraw(); break;
+    case 'exit':
+      if (d?.kind === 'poly' && d.points.length >= 3) { finishPoly(d.points); break; }
+      cancelDraw(); setTool('select'); break;
+  }
+  render();
+});
+
+let tipTimer = null;
+function showTip(msg, warn = false) {
+  const el = document.getElementById('tip');
+  el.textContent = msg;
+  el.classList.toggle('warn', warn);
+  el.classList.add('show');
+  clearTimeout(tipTimer);
+  tipTimer = setTimeout(() => el.classList.remove('show'), warn ? 3500 : 4000);
 }
 
 const toggle = (id, label, on) => `<label class="toggle">${label} <input id="${id}" type="checkbox" ${on ? 'checked' : ''}></label>`;
@@ -1557,7 +1781,7 @@ function panelPlan() {
     <div class="field"><label for="pWall">Room walls</label><input id="pWall" type="text" value="${esc(LI(doc.settings.wallThickness))}"></div>
     <div class="field"><label for="pPart">Standalone</label><input id="pPart" type="text" value="${esc(LI(doc.settings.partitionThickness))}"></div>
     ${toggle('pSnap', 'Snap to grid &amp; walls', prefs.snap)}
-    <h3>Shortcuts</h3>
+    <h3 class="keys-h">Shortcuts</h3>
     <ul class="keys">
       <li>Select / Pan <span><kbd>V</kbd> <kbd>H</kbd></span></li>
       <li>Room / Shape / Wall <span><kbd>R</kbd> <kbd>P</kbd> <kbd>W</kbd></span></li>
@@ -1571,7 +1795,7 @@ function panelPlan() {
       <li>Delete selected <kbd>Del</kbd></li>
       <li>Fit plan to screen <kbd>F</kbd></li>
     </ul>
-    <p class="note">While drawing, just start typing a length (like <b>12'6"</b> or <b>3.8m</b>) and press Enter.</p>`;
+    <p class="note keys-h">While drawing, just start typing a length (like <b>12'6"</b> or <b>3.8m</b>) and press Enter.</p>`;
   const pref = (id, key) => (panel.querySelector('#' + id).onchange = e => { prefs[key] = e.target.checked; savePrefs(); updateChrome(); render(); });
   pref('pIn', 'showInside'); pref('pOut', 'showOutside'); pref('pDims', 'showDims'); pref('pArea', 'showAreas'); pref('pSnap', 'snap');
   const drawBy = panel.querySelector('#pDrawBy');

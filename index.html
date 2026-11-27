@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>Blueprint</title>
   <meta name="description" content="A free floor plan and room design app that runs in your browser.">
   <link rel="stylesheet" href="css/style.css">
@@ -32,6 +32,9 @@
       <button class="icon-btn" id="zoomOut" title="Zoom out (−)" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
       <button class="zoom-label" id="zoomLabel" title="Fit plan to screen (F)">100%</button>
       <button class="icon-btn" id="zoomIn" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+      <button class="icon-btn phone-only" id="planBtn" title="Plan settings and totals" aria-label="Plan settings">
+        <svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      </button>
     </div>
   </header>
 
@@ -78,10 +81,13 @@
     <main class="stage" id="stage">
       <canvas id="plan"></canvas>
       <div class="totals" id="totals" hidden></div>
+      <div class="tip" id="tip"></div>
+      <div class="draw-bar" id="drawBar" hidden></div>
       <input id="lenInput" class="len-input" type="text" autocomplete="off" spellcheck="false" hidden>
       <div class="empty-hint" id="emptyHint">
         <strong>Start your floor plan</strong>
-        <span>Pick <b>Room</b> (R) to drag out a rectangle, or <b>Shape</b> (P) to click corners at any angle. Draw the inside of each room; walls are added around it.</span>
+        <span class="desk">Pick <b>Room</b> (R) to drag out a rectangle, or <b>Shape</b> (P) to click corners at any angle. Draw the inside of each room; walls are added around it.</span>
+        <span class="phone">Pick <b>Room</b> below and drag out a rectangle, or <b>Shape</b> to tap corners at any angle. Two fingers move and zoom.</span>
       </div>
     </main>
 

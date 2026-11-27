@@ -12,7 +12,6 @@ A free floor plan and room design app that runs entirely in your browser. No log
 - Type exact lengths and angles in the right panel. Accepts `12'6"`, `12 6`, `6 1/2"`, `3.5m`, `350cm`. Switch ft·in / metric at the top.
 - Snaps to the grid, corners, and walls. Hold **Alt** to turn snapping off, **Shift** to lock to 15° angles.
 - Undo / redo: Ctrl+Z / Ctrl+Shift+Z. Pan with Space+drag or the middle mouse button; scroll to zoom.
-- On a tablet, Blueprint is view-only (drag to pan, pinch to zoom).
 
 ## Doors, windows, measurements (Phase 2)
 
@@ -21,6 +20,16 @@ A free floor plan and room design app that runs entirely in your browser. No log
 - **Stairs (T):** drag in the direction you walk up, or click for a standard straight run. Set width, length and number of steps; drag the round handle to turn it, or flip up/down.
 - **Measurements:** inside wall lengths, outside wall lengths (joined into straight runs across the house), room dimensions and room areas, each switchable in the Plan panel. Total square footage is shown for the floor and the whole house.
 - **Tape measure (M):** click two points. Snaps to corners, wall faces, doors, windows and stairs.
+
+## On a phone or tablet
+
+Everything works by touch:
+
+- Tools sit in a strip along the bottom (swipe it sideways for more). The properties of whatever you select slide up from the bottom; tap the bar at the top of that sheet to shrink it, or × to close it. The ⚙ button at the top right opens plan settings and totals.
+- **One finger** moves the view; **two fingers** pan and pinch-zoom.
+- **Tap** something to select it, then drag it to move it. Things only move once selected, so you can't drag a room by accident.
+- When placing corners, doors, windows or a split, **slide your finger to aim** (a magnifier shows exactly where it will land) and **lift to place**.
+- While drawing, buttons along the bottom let you type an exact length or size, step back a corner, lock to 15° angles, turn snapping on or off, cancel, and finish.
 
 ## Running it
 
