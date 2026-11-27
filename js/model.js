@@ -11,8 +11,94 @@ export function newDoc() {
     vertices: {},
     walls: {},
     rooms: {},
-    settings: { wallThickness: 5, partitionThickness: 4, showLengths: true, snap: true },
+    openings: {},
+    stairs: {},
+    settings: { wallThickness: 5, partitionThickness: 4, drawBy: 'inside' },
   };
+}
+
+/** Bring a saved plan up to the current shape. */
+export function upgradeDoc(d) {
+  const base = newDoc();
+  const doc = Object.assign(base, d);
+  doc.settings = Object.assign(newDoc().settings, d.settings || {});
+  doc.openings ||= {};
+  doc.stairs ||= {};
+  return doc;
+}
+
+// ---------------------------------------------------------------- openings (doors, windows, gaps)
+export const OPENING_DEFAULTS = {
+  door: { width: 32, height: 80, sill: 0 },
+  window: { width: 36, height: 48, sill: 36 },
+  opening: { width: 36, height: 80, sill: 0 },
+};
+
+/** Where an opening sits right now. Its stored offset is clamped so it never hangs off the wall. */
+export function openingGeom(doc, o) {
+  const w = doc.walls[o.wall];
+  if (!w) return null;
+  const A = doc.vertices[w.a], B = doc.vertices[w.b];
+  const L = dist(A, B);
+  const d = L > 0 ? { x: (B.x - A.x) / L, y: (B.y - A.y) / L } : { x: 1, y: 0 };
+  const n = { x: -d.y, y: d.x };
+  const half = Math.min(o.width, L) / 2;
+  const s = Math.max(half, Math.min(L - half, o.offset));
+  const c = { x: A.x + d.x * s, y: A.y + d.y * s };
+  const p1 = { x: c.x - d.x * half, y: c.y - d.y * half };
+  const p2 = { x: c.x + d.x * half, y: c.y + d.y * half };
+  return { w, A, B, L, d, n, s, c, p1, p2, h: w.thickness / 2, width: half * 2 };
+}
+
+export function addOpening(doc, type, wallId, offset, props = {}) {
+  const id = uid(doc, 'o');
+  doc.openings[id] = { id, type, wall: wallId, offset, ...OPENING_DEFAULTS[type], hingeEnd: false, swingSide: 1, ...props };
+  return id;
+}
+
+/**
+ * Run a change to the walls, then put every door/window back on whichever wall now holds it
+ * (e.g. after a wall is split or two walls are joined). Doors keep facing the same way.
+ */
+function keepOpenings(doc, fn) {
+  const before = {};
+  for (const o of Object.values(doc.openings || {})) {
+    const g = openingGeom(doc, o);
+    if (g) before[o.id] = { c: g.c, d: g.d };
+  }
+  const result = fn();
+  for (const o of Object.values(doc.openings || {})) {
+    if (doc.walls[o.wall] || !before[o.id]) continue;
+    const near = wallNear(doc, before[o.id].c, 1);
+    if (!near) { delete doc.openings[o.id]; continue; }
+    const w = near.wall;
+    const A = doc.vertices[w.a], B = doc.vertices[w.b];
+    const L = dist(A, B);
+    o.wall = w.id;
+    o.offset = near.t * L;
+    const nd = { x: (B.x - A.x) / L, y: (B.y - A.y) / L };
+    if (nd.x * before[o.id].d.x + nd.y * before[o.id].d.y < 0) { o.hingeEnd = !o.hingeEnd; o.swingSide = -o.swingSide; }
+  }
+  return result;
+}
+
+function cleanOpenings(doc) {
+  for (const o of Object.values(doc.openings || {})) if (!doc.walls[o.wall]) delete doc.openings[o.id];
+}
+
+// ---------------------------------------------------------------- stairs
+export function addStair(doc, props) {
+  const id = uid(doc, 's');
+  doc.stairs[id] = { id, x: 0, y: 0, width: 36, length: 130, steps: 13, angle: -Math.PI / 2, ...props };
+  return id;
+}
+
+export function stairGeom(st) {
+  const u = { x: Math.cos(st.angle), y: Math.sin(st.angle) };
+  const v = { x: -u.y, y: u.x };
+  const hl = st.length / 2, hw = st.width / 2;
+  const at = (a, b) => ({ x: st.x + u.x * a + v.x * b, y: st.y + u.y * a + v.y * b });
+  return { u, v, at, corners: [at(-hl, -hw), at(hl, -hw), at(hl, hw), at(-hl, hw)] };
 }
 
 const uid = (doc, p) => `${p}${doc.nextId++}`;
@@ -114,6 +200,9 @@ export function addRoom(doc, verts, name) {
 
 /** Split a wall at parameter t (0..1). Returns the new vertex id. */
 export function splitWall(doc, wid, t = 0.5) {
+  return keepOpenings(doc, () => splitWallRaw(doc, wid, t));
+}
+function splitWallRaw(doc, wid, t) {
   const w = doc.walls[wid];
   if (!w) return null;
   const A = doc.vertices[w.a], B = doc.vertices[w.b];
@@ -148,6 +237,7 @@ export function deleteRoom(doc, rid) {
   const wids = roomWallIds(doc, room);
   delete doc.rooms[rid];
   for (const wid of wids) if (roomsUsingWall(doc, wid).length === 0) delete doc.walls[wid];
+  cleanOpenings(doc);
   gc(doc);
 }
 
@@ -155,11 +245,15 @@ export function deleteRoom(doc, rid) {
 export function deleteWall(doc, wid) {
   for (const r of roomsUsingWall(doc, wid)) delete doc.rooms[r.id];
   delete doc.walls[wid];
+  cleanOpenings(doc);
   gc(doc);
 }
 
 /** Delete a corner. Rooms keep their shape minus that corner; a straight run of two walls is joined. */
 export function deleteVertex(doc, vid) {
+  keepOpenings(doc, () => deleteVertexRaw(doc, vid));
+}
+function deleteVertexRaw(doc, vid) {
   const incident = wallsAt(doc, vid);
   const thickness = incident[0]?.thickness;
   for (const r of Object.values(doc.rooms)) {
@@ -185,6 +279,9 @@ export function deleteVertex(doc, vid) {
 /** Merge vertex `from` into vertex `into` (e.g. a corner dropped onto another corner). */
 export function mergeVertex(doc, from, into) {
   if (from === into) return;
+  keepOpenings(doc, () => mergeVertexRaw(doc, from, into));
+}
+function mergeVertexRaw(doc, from, into) {
   for (const w of Object.values(doc.walls)) {
     if (w.a === from) w.a = into;
     if (w.b === from) w.b = into;

@@ -69,6 +69,14 @@ input, select { font: inherit; color: inherit; }
 .len-input.bad { border-color: var(--danger); animation: shake .25s; }
 @keyframes shake { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
 
+.totals {
+  position: absolute; left: 12px; top: 12px; z-index: 4; display: flex; gap: 14px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: rgba(255,255,255,.92);
+  color: var(--muted); font-size: 12px; pointer-events: none; font-variant-numeric: tabular-nums;
+}
+.totals b { color: var(--text); font-weight: 600; margin-left: 4px; }
+.totals[hidden] { display: none; }
+.toolbar { overflow-y: auto; }
 .empty-hint {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;

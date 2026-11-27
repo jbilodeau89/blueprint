@@ -56,14 +56,32 @@
       <button class="tool" data-tool="split" title="Split a wall (S)">
         <svg viewBox="0 0 24 24"><path d="M3 12h7M14 12h7"/><path d="M12 5v14" stroke-dasharray="2 2.5"/></svg><span>Split</span>
       </button>
+      <div class="tool-sep"></div>
+      <button class="tool" data-tool="door" title="Door (D)">
+        <svg viewBox="0 0 24 24"><path d="M3 20h4M17 20h4"/><path d="M7 20V6"/><path d="M7 6a14 14 0 0 1 10 14" stroke-dasharray="2 2"/></svg><span>Door</span>
+      </button>
+      <button class="tool" data-tool="window" title="Window (N)">
+        <svg viewBox="0 0 24 24"><path d="M2 12h3M19 12h3"/><rect x="5" y="9" width="14" height="6"/><path d="M5 12h14"/></svg><span>Window</span>
+      </button>
+      <button class="tool" data-tool="opening" title="Opening — a doorway with no door (O)">
+        <svg viewBox="0 0 24 24"><path d="M2 12h5M17 12h5"/><path d="M7 8v8M17 8v8"/><path d="M7 12h10" stroke-dasharray="2 2"/></svg><span>Opening</span>
+      </button>
+      <button class="tool" data-tool="stair" title="Stairs (T)">
+        <svg viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18"/><path d="M6 7h12M6 11h12M6 15h12M6 19h12"/></svg><span>Stairs</span>
+      </button>
+      <div class="tool-sep"></div>
+      <button class="tool" data-tool="tape" title="Tape measure (M)">
+        <svg viewBox="0 0 24 24"><path d="M3 17 17 3l4 4L7 21z"/><path d="m7 13 2 2M10 10l2 2M13 7l2 2"/></svg><span>Measure</span>
+      </button>
     </nav>
 
     <main class="stage" id="stage">
       <canvas id="plan"></canvas>
+      <div class="totals" id="totals" hidden></div>
       <input id="lenInput" class="len-input" type="text" autocomplete="off" spellcheck="false" hidden>
       <div class="empty-hint" id="emptyHint">
         <strong>Start your floor plan</strong>
-        <span>Pick <b>Room</b> (R) to drag out a rectangle, or <b>Shape</b> (P) to click corners at any angle.</span>
+        <span>Pick <b>Room</b> (R) to drag out a rectangle, or <b>Shape</b> (P) to click corners at any angle. Draw the inside of each room; walls are added around it.</span>
       </div>
     </main>
 

@@ -1,40 +1,46 @@
 import * as M from './model.js';
+import * as Q from './measure.js';
 import { formatLen, formatLenInput, formatArea, parseLen, gridLevels } from './units.js';
-import { dist, sub, add, mul, norm, perp, dot, lineIntersect, projectToSegment, pointInPolygon, labelPoint, polygonArea, selfIntersects, deg, rad } from './geom.js';
+import { dist, sub, add, mul, norm, perp, dot, cross, lineIntersect, projectToSegment, pointInPolygon, labelPoint, polygonArea, selfIntersects, deg, rad } from './geom.js';
 
 // ---------------------------------------------------------------- state
 const STORE_KEY = 'blueprint.autosave.v1';
 const PREFS_KEY = 'blueprint.prefs.v1';
 
-const prefs = Object.assign({ units: 'imperial', snap: true, showLengths: true }, loadJSON(PREFS_KEY));
+const prefs = Object.assign(
+  { units: 'imperial', snap: true, showInside: true, showOutside: false, showDims: true, showAreas: true },
+  loadJSON(PREFS_KEY),
+);
 let doc = M.newDoc();
 const view = { cx: 180, cy: 120, scale: 2 }; // scale = screen px per inch
 {
   const saved = loadJSON(STORE_KEY);
   if (saved && saved.doc && saved.doc.vertices) {
-    doc = Object.assign(M.newDoc(), saved.doc);
-    doc.settings = Object.assign(M.newDoc().settings, saved.doc.settings);
+    doc = M.upgradeDoc(saved.doc);
     if (saved.view) Object.assign(view, saved.view);
   }
 }
 
 const ui = {
   tool: 'select',
-  selection: null,      // {type: 'wall'|'vertex'|'room', id}
+  selection: null,      // {type: 'wall'|'vertex'|'room'|'opening'|'stair', id}
   hover: null,
   hoverWall: null,      // wall highlighted from the panel
-  mouse: null,          // {x,y} world, raw
-  screen: null,         // {x,y} screen
+  mouse: null, screen: null,
   snap: null,
   draw: null,
   drag: null,
   pan: null,
+  place: null,          // door/window ghost
+  tape: null,           // tape measure {a, b, live}
+  splitAt: null,
   space: false, alt: false, shift: false,
 };
 const undoStack = [], redoStack = [];
 
 function loadJSON(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } }
+const savePrefs = () => saveJSON(PREFS_KEY, prefs);
 
 let saveTimer = null;
 function persist() {
@@ -63,21 +69,22 @@ function undo() {
   if (!undoStack.length) return;
   cancelDraw();
   redoStack.push(snapshot());
-  doc = JSON.parse(undoStack.pop());
+  doc = M.upgradeDoc(JSON.parse(undoStack.pop()));
   afterChange();
 }
 function redo() {
   if (!redoStack.length) return;
   cancelDraw();
   undoStack.push(snapshot());
-  doc = JSON.parse(redoStack.pop());
+  doc = M.upgradeDoc(JSON.parse(redoStack.pop()));
   afterChange();
+}
+function collection(type) {
+  return { wall: doc.walls, vertex: doc.vertices, room: doc.rooms, opening: doc.openings, stair: doc.stairs }[type];
 }
 function validateSelection() {
   const s = ui.selection;
-  if (!s) return;
-  const coll = { wall: doc.walls, vertex: doc.vertices, room: doc.rooms }[s.type];
-  if (!coll || !coll[s.id]) ui.selection = null;
+  if (s && !collection(s.type)?.[s.id]) ui.selection = null;
 }
 
 // ---------------------------------------------------------------- canvas & view
@@ -107,12 +114,20 @@ function zoomAt(factor, sx, sy) {
   updateChrome(); persist(); render();
 }
 
+function planBounds() {
+  const pts = [...Object.values(doc.vertices)];
+  for (const st of Object.values(doc.stairs)) pts.push(...M.stairGeom(st).corners);
+  if (!pts.length) return null;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
+}
+
 function fitView() {
-  const b = M.bounds(doc);
+  const b = planBounds();
   if (!b) { view.cx = 180; view.cy = 120; view.scale = 2; }
   else {
     const w = Math.max(b.maxX - b.minX, 60), h = Math.max(b.maxY - b.minY, 60);
-    view.scale = Math.min(60, Math.max(0.08, Math.min((W - 120) / w, (H - 120) / h)));
+    view.scale = Math.min(60, Math.max(0.08, Math.min((W - 140) / w, (H - 140) / h)));
     view.cx = (b.minX + b.maxX) / 2; view.cy = (b.minY + b.maxY) / 2;
   }
   updateChrome(); persist(); render();
@@ -128,52 +143,9 @@ function gridInfo() {
   return { minor, major };
 }
 
-// ---------------------------------------------------------------- snapping
-/**
- * Snap a raw world point. Order: existing corner > existing wall > grid (with alignment guides).
- * Holding Alt turns snapping off; holding Shift locks the angle to 15° steps from `from`.
- */
-function snapPoint(raw, opts = {}) {
-  const exclude = opts.exclude || new Set();
-  const px = 1 / view.scale;
-  const step = gridInfo().minor;
-  const snapping = prefs.snap && !ui.alt;
-
-  if (opts.from && ui.shift) {
-    const d = sub(raw, opts.from);
-    let a = Math.atan2(d.y, d.x);
-    a = Math.round(a / rad(15)) * rad(15);
-    let L = Math.hypot(d.x, d.y);
-    if (snapping) L = Math.round(L / step) * step;
-    return { x: opts.from.x + Math.cos(a) * L, y: opts.from.y + Math.sin(a) * L, type: 'angle' };
-  }
-  if (!snapping) return { ...raw, type: 'free' };
-
-  // pending points of the shape being drawn
-  for (const p of opts.extra || []) if (dist(p, raw) <= 10 * px) return { x: p.x, y: p.y, type: 'vertex', pending: true };
-  const v = M.vertexNear(doc, raw, 10 * px, exclude);
-  if (v) return { x: v.x, y: v.y, type: 'vertex', id: v.id };
-  if (!opts.noWall) {
-    const w = M.wallNear(doc, raw, 8 * px, exclude);
-    if (w) return { x: w.x, y: w.y, type: 'wall', wallId: w.wall.id, t: w.t };
-  }
-  let x = Math.round(raw.x / step) * step, y = Math.round(raw.y / step) * step;
-  const guides = [];
-  const tol = 6 * px;
-  let bx = tol, by = tol, gx = null, gy = null;
-  const cands = [...Object.values(doc.vertices).filter(v => !exclude.has(v.id)), ...(opts.extra || [])];
-  for (const c of cands) {
-    const dx = Math.abs(c.x - raw.x), dy = Math.abs(c.y - raw.y);
-    if (dx < bx) { bx = dx; gx = c; }
-    if (dy < by) { by = dy; gy = c; }
-  }
-  if (gx) { x = gx.x; guides.push({ from: gx, axis: 'x' }); }
-  if (gy) { y = gy.y; guides.push({ from: gy, axis: 'y' }); }
-  return { x, y, type: 'grid', guides };
-}
-
-// ---------------------------------------------------------------- wall geometry for drawing
-function wallPolygons() {
+// ---------------------------------------------------------------- wall geometry
+/** Wall outlines with clean mitred corners, plus each wall's two face segments (both ordered a→b). */
+function wallGeometry() {
   const ends = {};
   for (const w of Object.values(doc.walls)) {
     (ends[w.a] ||= []).push({ w, other: w.b });
@@ -183,8 +155,7 @@ function wallPolygons() {
   for (const [vid, list] of Object.entries(ends)) {
     const v = doc.vertices[vid];
     for (const e of list) {
-      const o = doc.vertices[e.other];
-      e.d = norm(sub(o, v));
+      e.d = norm(sub(doc.vertices[e.other], v));
       e.ang = Math.atan2(e.d.y, e.d.x);
       e.h = e.w.thickness / 2;
     }
@@ -197,28 +168,162 @@ function wallPolygons() {
       if (n > 1) {
         const ccw = list[(i + 1) % n], cw = list[(i - 1 + n) % n];
         const lim = 6 * Math.max(e.h, ccw.h, cw.h);
-        const L = lineIntersect(left, e.d, add(v, mul(perp(ccw.d), -ccw.h)), ccw.d);
-        if (L && dist(L, v) < lim) left = L;
-        const R = lineIntersect(right, e.d, add(v, mul(perp(cw.d), cw.h)), cw.d);
-        if (R && dist(R, v) < lim) right = R;
+        const Lp = lineIntersect(left, e.d, add(v, mul(perp(ccw.d), -ccw.h)), ccw.d);
+        if (Lp && dist(Lp, v) < lim) left = Lp;
+        const Rp = lineIntersect(right, e.d, add(v, mul(perp(cw.d), cw.h)), cw.d);
+        if (Rp && dist(Rp, v) < lim) right = Rp;
       }
       corner[`${e.w.id}:${vid}`] = { left, right };
     }
   }
-  const polys = {};
+  const polys = {}, faces = {};
   for (const w of Object.values(doc.walls)) {
     const ca = corner[`${w.id}:${w.a}`], cb = corner[`${w.id}:${w.b}`];
     polys[w.id] = [ca.left, cb.right, doc.vertices[w.b], cb.left, ca.right, doc.vertices[w.a]];
+    faces[w.id] = { plus: [ca.left, cb.right], minus: [ca.right, cb.left] };
   }
-  return polys;
+  return { polys, faces };
+}
+
+/** Which side of a wall (+1 / -1 along its normal) faces into a room, or 0 for none. */
+function roomSideOfWall(w) {
+  const rooms = M.roomsUsingWall(doc, w.id);
+  if (!rooms.length) return 0;
+  const A = doc.vertices[w.a], B = doc.vertices[w.b];
+  const c = labelPoint(M.roomPoints(doc, rooms[0]));
+  const n = perp(norm(sub(B, A)));
+  return dot(sub(c, mul(add(A, B), 0.5)), n) >= 0 ? 1 : -1;
+}
+
+// ---------------------------------------------------------------- snapping
+/**
+ * Snap a raw world point. Order: corners (wall centers, wall faces, items) > walls & faces > grid + alignment.
+ * Holding Alt turns snapping off; holding Shift locks the angle to 15° steps from `from`.
+ */
+function snapPoint(raw, opts = {}) {
+  const exclude = opts.exclude || new Set();
+  const px = 1 / view.scale;
+  const step = gridInfo().minor;
+  const snapping = prefs.snap && !ui.alt;
+
+  if (opts.from && ui.shift) {
+    const d = sub(raw, opts.from);
+    let a = Math.atan2(d.y, d.x);
+    a = Math.round(a / rad(15)) * rad(15);
+    let len = Math.hypot(d.x, d.y);
+    if (snapping) len = Math.round(len / step) * step;
+    return { x: opts.from.x + Math.cos(a) * len, y: opts.from.y + Math.sin(a) * len, type: 'angle' };
+  }
+  if (!snapping) return { ...raw, type: 'free' };
+
+  const { faces } = wallGeometry();
+  const walls = Object.values(doc.walls).filter(w => !exclude.has(w.a) && !exclude.has(w.b));
+  const faceCorners = [];
+  for (const w of walls) for (const f of [faces[w.id].plus, faces[w.id].minus]) faceCorners.push(f[0], f[1]);
+  let best = null, bd = 10 * px;
+  const consider = (p, type, extra) => { const d = dist(p, raw); if (d <= bd) { bd = d; best = { x: p.x, y: p.y, type, ...extra }; } };
+  for (const p of opts.extra || []) consider(p, 'vertex', { pending: true });
+  if (best) return best;
+  // Drawing a room by its inside: wall faces matter more than wall centers.
+  const centersFirst = !opts.preferFaces;
+  if (centersFirst) for (const v of Object.values(doc.vertices)) if (!exclude.has(v.id)) consider(v, 'vertex', { id: v.id });
+  if (best) return best;
+  bd = 8 * px;
+  for (const c of faceCorners) consider(c, 'corner');
+  if (best) return best;
+  if (!centersFirst) { bd = 8 * px; for (const v of Object.values(doc.vertices)) if (!exclude.has(v.id)) consider(v, 'vertex', { id: v.id }); }
+  if (opts.items) {
+    for (const o of Object.values(doc.openings)) {
+      const g = M.openingGeom(doc, o);
+      if (!g) continue;
+      for (const p of [g.p1, g.p2]) for (const s of [-1, 1]) consider(add(p, mul(g.n, s * g.h)), 'corner');
+    }
+    for (const st of Object.values(doc.stairs)) for (const p of M.stairGeom(st).corners) consider(p, 'corner');
+  }
+  if (best) return best;
+
+  const alignTo = [...Object.values(doc.vertices).filter(v => !exclude.has(v.id)), ...faceCorners, ...(opts.extra || [])];
+  const tol = 6 * px;
+
+  if (!opts.noWall) {
+    bd = 8 * px;
+    let seg = null;
+    for (const w of walls) {
+      const A = doc.vertices[w.a], B = doc.vertices[w.b];
+      const pr = projectToSegment(raw, A, B);
+      if (pr.d < bd) { bd = pr.d; best = { x: pr.x, y: pr.y, type: 'wall', wallId: w.id, t: pr.t }; seg = [A, B]; }
+      for (const f of [faces[w.id].plus, faces[w.id].minus]) {
+        const q = projectToSegment(raw, f[0], f[1]);
+        if (q.d < bd) { bd = q.d; best = { x: q.x, y: q.y, type: 'face' }; seg = f; }
+      }
+    }
+    if (best) {
+      // slide along the wall to line up with a nearby corner
+      const dir = norm(sub(seg[1], seg[0]));
+      let ba = tol, pick = null;
+      for (const c of alignTo) {
+        const off = dot(sub(c, best), dir);
+        if (Math.abs(off) < ba && dist(c, best) > 1e-6) { ba = Math.abs(off); pick = c; }
+      }
+      if (pick) {
+        const moved = add(best, mul(dir, dot(sub(pick, best), dir)));
+        const L = dist(seg[0], seg[1]);
+        const t = dot(sub(moved, seg[0]), dir) / (L || 1);
+        if (t >= 0 && t <= 1) {
+          best.x = moved.x; best.y = moved.y;
+          if (best.type === 'wall') best.t = t;
+          best.guides = [{ a: pick }];
+        }
+      }
+      return best;
+    }
+  }
+
+  let x = Math.round(raw.x / step) * step, y = Math.round(raw.y / step) * step;
+  const guides = [];
+  let bx = tol, by = tol, gx = null, gy = null;
+  for (const c of alignTo) {
+    const dx = Math.abs(c.x - raw.x), dy = Math.abs(c.y - raw.y);
+    if (dx < bx) { bx = dx; gx = c; }
+    if (dy < by) { by = dy; gy = c; }
+  }
+  if (gx) x = gx.x;
+  if (gy) y = gy.y;
+  if (gx) guides.push({ a: gx });
+  if (gy) guides.push({ a: gy });
+  return { x, y, type: 'grid', guides };
 }
 
 // ---------------------------------------------------------------- hit testing
 function hitTest(sx, sy) {
   const p = toWorld(sx, sy);
   const px = 1 / view.scale;
+  const sel = ui.selection;
+  const sp = { x: sx, y: sy };
+
+  // handles of the selected item first
+  if (sel?.type === 'opening' && doc.openings[sel.id]) {
+    const g = M.openingGeom(doc, doc.openings[sel.id]);
+    if (g) {
+      if (dist(toScreen(g.p1), sp) < 8) return { type: 'opening', id: sel.id, handle: 1 };
+      if (dist(toScreen(g.p2), sp) < 8) return { type: 'opening', id: sel.id, handle: 2 };
+    }
+  }
+  if (sel?.type === 'stair' && doc.stairs[sel.id]) {
+    if (dist(toScreen(stairRotateHandle(doc.stairs[sel.id])), sp) < 9) return { type: 'stair', id: sel.id, handle: 'rotate' };
+  }
+
   const v = M.vertexNear(doc, p, 7 * px);
   if (v) return { type: 'vertex', id: v.id };
+
+  for (const o of Object.values(doc.openings)) {
+    const g = M.openingGeom(doc, o);
+    if (!g) continue;
+    const along = dot(sub(p, g.A), g.d), across = dot(sub(p, g.A), g.n);
+    if (Math.abs(along - g.s) <= g.width / 2 && Math.abs(across) <= Math.max(g.h, 6 * px)) return { type: 'opening', id: o.id };
+  }
+  for (const st of Object.values(doc.stairs)) if (pointInPolygon(p, M.stairGeom(st).corners)) return { type: 'stair', id: st.id };
+
   let best = null, bd = Infinity;
   for (const w of Object.values(doc.walls)) {
     const pr = projectToSegment(p, doc.vertices[w.a], doc.vertices[w.b]);
@@ -237,16 +342,23 @@ function hitTest(sx, sy) {
   return room ? { type: 'room', id: room.id } : null;
 }
 
+function stairRotateHandle(st) {
+  const g = M.stairGeom(st);
+  return add(g.at(st.length / 2, 0), mul(g.u, 22 / view.scale));
+}
+
 // ---------------------------------------------------------------- rendering
 let raf = 0;
 function render() { if (!raf) raf = requestAnimationFrame(draw); }
 
 const COLORS = {
-  bg: '#fbfbfc', gridMinor: '#eef0f3', gridMajor: '#dde1e7', axis: '#c9cfd8',
+  bg: '#fbfbfc', gridMinor: '#eef0f3', gridMajor: '#dde1e7',
   wall: '#2f3640', partition: '#5f6875', wallSel: '#2563eb', wallHover: '#4b5563',
   room: 'rgba(37, 99, 235, 0.045)', roomSel: 'rgba(37, 99, 235, 0.13)', roomHover: 'rgba(37, 99, 235, 0.08)',
-  accent: '#2563eb', label: '#1f2430', muted: '#6b7280', guide: '#f97316',
+  accent: '#2563eb', label: '#1f2430', muted: '#6b7280', guide: '#f97316', tape: '#e11d48',
+  inside: '#475569', outside: '#0f766e', item: '#334155',
 };
+const ACCENT_PILL = { bg: COLORS.accent, color: '#fff', font: '600 11px system-ui, sans-serif' };
 
 function draw() {
   raf = 0;
@@ -258,6 +370,7 @@ function draw() {
   const sel = ui.selection, hov = ui.hover;
   const isSel = (t, id) => sel && sel.type === t && sel.id === id;
   const isHov = (t, id) => hov && hov.type === t && hov.id === id;
+  const G = wallGeometry();
 
   // rooms
   for (const r of Object.values(doc.rooms)) {
@@ -268,13 +381,25 @@ function draw() {
     ctx.fill();
   }
 
-  // walls
+  // stairs (under walls so walls stay crisp where they meet)
+  for (const st of Object.values(doc.stairs)) drawStair(st, isSel('stair', st.id), isHov('stair', st.id));
+
+  // walls, with gaps cut where doors/windows sit
   const roomWalls = new Set();
   for (const r of Object.values(doc.rooms)) M.roomWallIds(doc, r).forEach(id => roomWalls.add(id));
-  const polys = wallPolygons();
   const selRoomWalls = sel && sel.type === 'room' && doc.rooms[sel.id] ? new Set(M.roomWallIds(doc, doc.rooms[sel.id])) : null;
+  const openings = Object.values(doc.openings).map(o => ({ o, g: M.openingGeom(doc, o) })).filter(x => x.g);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  for (const { g } of openings) {
+    const e = g.h + 1 / view.scale;
+    const q = [add(g.p1, mul(g.n, e)), add(g.p2, mul(g.n, e)), add(g.p2, mul(g.n, -e)), add(g.p1, mul(g.n, -e))].map(toScreen);
+    ctx.moveTo(q[0].x, q[0].y); q.slice(1).forEach(s => ctx.lineTo(s.x, s.y)); ctx.closePath();
+  }
+  ctx.clip('evenodd');
   for (const w of Object.values(doc.walls)) {
-    pathPoly(polys[w.id]);
+    pathPoly(G.polys[w.id]);
     let c = roomWalls.has(w.id) ? COLORS.wall : COLORS.partition;
     if (isSel('wall', w.id) || ui.hoverWall === w.id) c = COLORS.wallSel;
     else if (isHov('wall', w.id)) c = COLORS.wallHover;
@@ -282,37 +407,48 @@ function draw() {
     ctx.fill();
     if (selRoomWalls && selRoomWalls.has(w.id)) { ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 1.5; ctx.stroke(); }
   }
+  ctx.restore();
 
-  // room labels
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  for (const r of Object.values(doc.rooms)) {
-    const pts = M.roomPoints(doc, r);
-    if (pts.length < 3) continue;
-    const c = toScreen(labelPoint(pts));
-    ctx.font = '600 13px system-ui, sans-serif';
-    ctx.fillStyle = COLORS.label;
-    ctx.fillText(r.name, c.x, c.y);
-  }
+  for (const { o, g } of openings) drawOpening(o, g, isSel('opening', o.id) ? COLORS.accent : isHov('opening', o.id) ? '#4b5563' : COLORS.item);
 
-  if (prefs.showLengths) drawWallLengths(roomWalls);
+  drawMeasurements(G, roomWalls);
+  drawRoomLabels();
 
   // corners
-  const showCorners = ui.tool !== 'pan';
-  for (const v of Object.values(doc.vertices)) {
-    const s = toScreen(v);
-    const on = isSel('vertex', v.id), h = isHov('vertex', v.id);
-    if (!showCorners && !on) continue;
-    ctx.beginPath();
-    ctx.arc(s.x, s.y, on || h ? 5 : 3, 0, Math.PI * 2);
-    ctx.fillStyle = on ? COLORS.accent : '#fff';
-    ctx.fill();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = on || h ? COLORS.accent : '#8a93a0';
-    ctx.stroke();
+  if (['select', 'rect', 'poly', 'wall', 'split'].includes(ui.tool) || sel?.type === 'vertex') {
+    for (const v of Object.values(doc.vertices)) {
+      const s = toScreen(v);
+      const on = isSel('vertex', v.id), h = isHov('vertex', v.id);
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, on || h ? 5 : 3, 0, Math.PI * 2);
+      ctx.fillStyle = on ? COLORS.accent : '#fff';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = on || h ? COLORS.accent : '#8a93a0';
+      ctx.stroke();
+    }
   }
 
-  drawToolPreview();
-  document.getElementById('emptyHint').hidden = Object.keys(doc.vertices).length > 0 || !!ui.draw;
+  // selection extras
+  if (sel?.type === 'opening' && doc.openings[sel.id]) {
+    const o = doc.openings[sel.id], g = M.openingGeom(doc, o);
+    if (g) {
+      drawOpeningDims(g, G);
+      for (const p of [g.p1, g.p2]) handle(toScreen(p));
+    }
+  }
+  if (sel?.type === 'stair' && doc.stairs[sel.id]) {
+    const st = doc.stairs[sel.id];
+    const a = toScreen(M.stairGeom(st).at(st.length / 2, 0)), h = toScreen(stairRotateHandle(st));
+    ctx.save(); ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(h.x, h.y); ctx.stroke(); ctx.restore();
+    ctx.beginPath(); ctx.arc(h.x, h.y, 6, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 2; ctx.stroke();
+  }
+
+  drawToolPreview(G);
+  drawTape();
+  document.getElementById('emptyHint').hidden = Object.keys(doc.vertices).length > 0 || Object.keys(doc.stairs).length > 0 || !!ui.draw;
 }
 
 function pathPoly(pts) {
@@ -320,18 +456,23 @@ function pathPoly(pts) {
   pts.forEach((p, i) => { const s = toScreen(p); i ? ctx.lineTo(s.x, s.y) : ctx.moveTo(s.x, s.y); });
   ctx.closePath();
 }
+function line(a, b) { const p = toScreen(a), q = toScreen(b); ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke(); }
+function handle(s) {
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 1.5;
+  ctx.fillRect(s.x - 4, s.y - 4, 8, 8); ctx.strokeRect(s.x - 4, s.y - 4, 8, 8);
+}
 
 function drawGrid() {
   const { minor, major } = gridInfo();
   const tl = toWorld(0, 0), br = toWorld(W, H);
-  const lines = (step, color, width) => {
+  const lines = (step, color) => {
     ctx.beginPath();
     for (let x = Math.floor(tl.x / step) * step; x <= br.x; x += step) { const sx = Math.round((x - view.cx) * view.scale + W / 2) + 0.5; ctx.moveTo(sx, 0); ctx.lineTo(sx, H); }
     for (let y = Math.floor(tl.y / step) * step; y <= br.y; y += step) { const sy = Math.round((y - view.cy) * view.scale + H / 2) + 0.5; ctx.moveTo(0, sy); ctx.lineTo(W, sy); }
-    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.stroke();
   };
-  if (minor * view.scale >= 6) lines(minor, COLORS.gridMinor, 1);
-  lines(major, COLORS.gridMajor, 1);
+  if (minor * view.scale >= 6) lines(minor, COLORS.gridMinor);
+  lines(major, COLORS.gridMajor);
 }
 
 function pill(text, x, y, angle = 0, opts = {}) {
@@ -354,94 +495,232 @@ function roundRect(x, y, w, h, r) {
   ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
   ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
 }
-
 /** Readable angle for text running along a segment (never upside down). */
 function textAngle(a, b) {
   let ang = Math.atan2(b.y - a.y, b.x - a.x);
-  if (ang > Math.PI / 2) ang -= Math.PI;
-  if (ang < -Math.PI / 2) ang += Math.PI;
+  if (ang > Math.PI / 2 + 1e-3) ang -= Math.PI;
+  if (ang < -Math.PI / 2 + 1e-3) ang += Math.PI;
   return ang;
 }
+/** Label a segment, nudged `offPx` screen pixels along unit normal n. */
+function segLabel(a, b, n, offPx, text, opts) {
+  const sa = toScreen(a), sb = toScreen(b);
+  if (dist(sa, sb) < 40) return;
+  pill(text, (sa.x + sb.x) / 2 + n.x * offPx, (sa.y + sb.y) / 2 + n.y * offPx, textAngle(sa, sb), opts);
+}
 
-function drawWallLengths(roomWalls) {
-  const owner = {};
-  for (const r of Object.values(doc.rooms)) for (const id of M.roomWallIds(doc, r)) (owner[id] ||= []).push(r);
-  for (const w of Object.values(doc.walls)) {
-    const A = doc.vertices[w.a], B = doc.vertices[w.b];
-    const sa = toScreen(A), sb = toScreen(B);
-    const sl = dist(sa, sb);
-    if (sl < 44) continue;
-    let mid = { x: (sa.x + sb.x) / 2, y: (sa.y + sb.y) / 2 };
-    const rooms = owner[w.id] || [];
-    if (rooms.length === 1) {
-      // put the label on the outside of the room
-      const c = labelPoint(M.roomPoints(doc, rooms[0]));
-      const n = norm(perp(sub(B, A)));
-      const wm = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 };
-      const side = dot(sub(c, wm), n) > 0 ? -1 : 1;
-      const off = w.thickness / 2 * view.scale + 11;
-      mid = add(mid, mul(n, side * off));
+// ---------- measurements
+function drawMeasurements(G, roomWalls) {
+  if (prefs.showInside) {
+    for (const r of Object.values(doc.rooms)) {
+      const inner = Q.roomInterior(doc, r);
+      const sign = polygonArea(inner.pts) > 0 ? 1 : -1;
+      for (const e of Q.mergeStraight(inner.edges)) {
+        const inward = mul(perp(norm(sub(e.b, e.a))), sign);
+        segLabel(e.a, e.b, inward, 11, formatLen(dist(e.a, e.b), prefs.units), { color: COLORS.inside });
+      }
     }
-    pill(formatLen(dist(A, B), prefs.units), mid.x, mid.y, textAngle(sa, sb));
+    for (const w of Object.values(doc.walls)) {
+      if (roomWalls.has(w.id)) continue;
+      const A = doc.vertices[w.a], B = doc.vertices[w.b];
+      segLabel(A, B, perp(norm(sub(B, A))), w.thickness / 2 * view.scale + 10, formatLen(dist(A, B), prefs.units));
+    }
+  }
+  if (prefs.showOutside) {
+    for (const run of Q.exteriorRuns(doc, G.faces)) {
+      segLabel(run.a, run.b, run.out, 12, formatLen(run.length, prefs.units), { color: COLORS.outside, border: '#99d5cc' });
+    }
   }
 }
 
-function drawToolPreview() {
+function drawRoomLabels() {
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const r of Object.values(doc.rooms)) {
+    const pts = M.roomPoints(doc, r);
+    if (pts.length < 3) continue;
+    const inner = Q.roomInterior(doc, r);
+    const c = toScreen(labelPoint(inner.pts));
+    const lines = [{ text: r.name, font: '600 13px system-ui, sans-serif', color: COLORS.label }];
+    if (prefs.showAreas) lines.push({ text: formatArea(inner.area, prefs.units), font: '12px system-ui, sans-serif', color: COLORS.muted });
+    if (prefs.showDims) {
+      const d = Q.roomDims(inner);
+      lines.push({ text: `${formatLen(d.w, prefs.units)} × ${formatLen(d.d, prefs.units)}`, font: '12px system-ui, sans-serif', color: COLORS.muted });
+    }
+    let y = c.y - (lines.length - 1) * 8;
+    for (const l of lines) {
+      ctx.font = l.font;
+      ctx.fillStyle = 'rgba(251,251,252,0.85)';
+      const tw = ctx.measureText(l.text).width;
+      ctx.fillRect(c.x - tw / 2 - 3, y - 7, tw + 6, 14);
+      ctx.fillStyle = l.color;
+      ctx.fillText(l.text, c.x, y);
+      y += 16;
+    }
+  }
+}
+
+// ---------- doors, windows, openings
+function drawOpening(o, g, color) {
+  const { p1, p2, n, h, d } = g;
+  ctx.save();
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.lineCap = 'butt';
+  // jambs
+  line(add(p1, mul(n, h)), add(p1, mul(n, -h)));
+  line(add(p2, mul(n, h)), add(p2, mul(n, -h)));
+  if (o.type === 'window') {
+    const q = [add(p1, mul(n, h)), add(p2, mul(n, h)), add(p2, mul(n, -h)), add(p1, mul(n, -h))];
+    pathPoly(q); ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke();
+    ctx.lineWidth = 1;
+    line(add(p1, mul(n, h * 0.3)), add(p2, mul(n, h * 0.3)));
+    line(add(p1, mul(n, -h * 0.3)), add(p2, mul(n, -h * 0.3)));
+  } else if (o.type === 'door') {
+    const side = o.swingSide || 1;
+    const hingeEnd = o.hingeEnd ? p2 : p1, freeEnd = o.hingeEnd ? p1 : p2;
+    const H = add(hingeEnd, mul(n, side * h));
+    const J = add(freeEnd, mul(n, side * h));
+    const leaf = add(H, mul(n, side * g.width));
+    ctx.lineWidth = 2.5;
+    line(H, leaf);
+    const sH = toScreen(H), r = g.width * view.scale;
+    const a1 = Math.atan2(leaf.y - H.y, leaf.x - H.x), a2 = Math.atan2(J.y - H.y, J.x - H.x);
+    let delta = a2 - a1;
+    while (delta > Math.PI) delta -= 2 * Math.PI;
+    while (delta < -Math.PI) delta += 2 * Math.PI;
+    ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.arc(sH.x, sH.y, r, a1, a1 + delta, delta < 0); ctx.stroke();
+    ctx.setLineDash([]);
+  } else {
+    ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    line(add(p1, mul(n, h)), add(p2, mul(n, h)));
+    line(add(p1, mul(n, -h)), add(p2, mul(n, -h)));
+  }
+  ctx.restore();
+  void d;
+}
+
+/** Distances from an opening's edges to the ends of the wall face on the room side. */
+function openingDims(g, G) {
+  const side = roomSideOfWall(g.w) || 1;
+  const face = side > 0 ? G.faces[g.w.id].plus : G.faces[g.w.id].minus;
+  const left = dot(sub(g.p1, face[0]), g.d);
+  const right = dot(sub(face[1], g.p2), g.d);
+  return { side, face, left, right };
+}
+function drawOpeningDims(g, G) {
+  const { side, face, left, right } = openingDims(g, G);
+  const off = mul(g.n, side * (g.h + 16 / view.scale));
+  ctx.save();
+  ctx.strokeStyle = COLORS.guide; ctx.lineWidth = 1;
+  const segs = [];
+  const f0 = add(g.A, mul(g.d, dot(sub(face[0], g.A), g.d)));
+  const f1 = add(g.A, mul(g.d, dot(sub(face[1], g.A), g.d)));
+  if (left > 0.5) segs.push([f0, g.p1, left]);
+  if (right > 0.5) segs.push([g.p2, f1, right]);
+  for (const [a, b, len] of segs) {
+    const A = add(a, off), B = add(b, off);
+    line(A, B);
+    for (const p of [A, B]) line(add(p, mul(g.n, 4 / view.scale)), add(p, mul(g.n, -4 / view.scale)));
+    const sa = toScreen(A), sb = toScreen(B);
+    if (dist(sa, sb) > 30) pill(formatLen(len, prefs.units), (sa.x + sb.x) / 2, (sa.y + sb.y) / 2, textAngle(sa, sb), { color: COLORS.guide, border: COLORS.guide });
+  }
+  ctx.restore();
+}
+
+// ---------- stairs
+function drawStair(st, selected, hovered) {
+  const g = M.stairGeom(st);
+  const color = selected ? COLORS.accent : hovered ? '#4b5563' : COLORS.item;
+  ctx.save();
+  pathPoly(g.corners);
+  ctx.fillStyle = selected ? 'rgba(37,99,235,0.08)' : 'rgba(255,255,255,0.85)';
+  ctx.fill();
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.lineWidth = 1;
+  const hl = st.length / 2, hw = st.width / 2;
+  for (let k = 1; k < st.steps; k++) {
+    const a = -hl + (st.length * k) / st.steps;
+    line(g.at(a, -hw), g.at(a, hw));
+  }
+  // direction arrow: travelling up
+  const s = toScreen(g.at(-hl + st.length * 0.06, 0)), e = toScreen(g.at(hl - st.length * 0.04, 0));
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(e.x, e.y); ctx.stroke();
+  const ang = Math.atan2(e.y - s.y, e.x - s.x), ah = Math.min(10, st.width * view.scale * 0.3);
+  ctx.beginPath();
+  ctx.moveTo(e.x, e.y); ctx.lineTo(e.x - ah * Math.cos(ang - 0.45), e.y - ah * Math.sin(ang - 0.45));
+  ctx.moveTo(e.x, e.y); ctx.lineTo(e.x - ah * Math.cos(ang + 0.45), e.y - ah * Math.sin(ang + 0.45));
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(s.x, s.y, 2.5, 0, Math.PI * 2); ctx.fillStyle = color; ctx.fill();
+  if (st.width * view.scale > 26) {
+    const t = toScreen(g.at(-hl + Math.min(st.length * 0.16, 24), 0));
+    pill('UP', t.x, t.y, textAngle(s, e), { color, font: '600 10px system-ui, sans-serif' });
+  }
+  ctx.restore();
+}
+
+// ---------- tool previews
+function drawToolPreview(G) {
   const d = ui.draw;
   const s = ui.snap;
-  // alignment guides
   if (s && s.guides) {
     ctx.save();
     ctx.setLineDash([4, 4]); ctx.strokeStyle = COLORS.guide; ctx.lineWidth = 1;
-    for (const g of s.guides) {
-      const a = toScreen(g.from), b = toScreen(s);
-      ctx.beginPath();
-      if (g.axis === 'x') { ctx.moveTo(a.x, a.y); ctx.lineTo(a.x, b.y); }
-      else { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, a.y); }
-      ctx.stroke();
+    for (const gd of s.guides) {
+      const a = toScreen(gd.a), b = toScreen(s);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     }
     ctx.restore();
   }
+
+  const insideMode = doc.settings.drawBy === 'inside';
+  const roomBand = (pts, closed) => {
+    // show where the walls will go
+    const t = doc.settings.wallThickness;
+    if (closed && pts.length >= 3 && Math.abs(polygonArea(pts)) > 1) {
+      const outer = insideMode ? Q.offsetPolygon(pts, () => t) : Q.offsetPolygon(pts, () => t / 2);
+      const inner = insideMode ? pts : Q.offsetPolygon(pts, () => -t / 2);
+      ctx.beginPath();
+      outer.forEach((p, i) => { const q = toScreen(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); }); ctx.closePath();
+      inner.forEach((p, i) => { const q = toScreen(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); }); ctx.closePath();
+      ctx.fillStyle = 'rgba(37,99,235,0.28)';
+      ctx.fill('evenodd');
+    }
+  };
 
   if (d && (d.kind === 'poly' || d.kind === 'wall')) {
     const pts = d.kind === 'poly' ? d.points : (d.start ? [d.start] : []);
     if (pts.length) {
       const cur = d.cursor || pts[pts.length - 1];
+      const all = [...pts, cur];
+      if (d.kind === 'poly') roomBand(all, all.length >= 3);
       ctx.save();
       ctx.beginPath();
-      pts.forEach((p, i) => { const q = toScreen(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); });
-      const c = toScreen(cur);
-      ctx.lineTo(c.x, c.y);
-      if (d.kind === 'poly' && pts.length >= 2) {
-        ctx.fillStyle = 'rgba(37,99,235,0.06)';
-        ctx.fill();
+      all.forEach((p, i) => { const q = toScreen(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); });
+      if (d.kind === 'wall') {
+        ctx.strokeStyle = COLORS.accent; ctx.globalAlpha = 0.35; ctx.lineCap = 'round';
+        ctx.lineWidth = Math.max(2, doc.settings.partitionThickness * view.scale); ctx.stroke();
+        ctx.globalAlpha = 1;
       }
-      ctx.strokeStyle = COLORS.accent;
-      ctx.lineWidth = Math.max(2, (d.kind === 'wall' ? doc.settings.partitionThickness : doc.settings.wallThickness) * view.scale);
-      ctx.globalAlpha = 0.35; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-      ctx.stroke();
-      ctx.globalAlpha = 1; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 1.5; ctx.stroke();
       if (d.kind === 'poly' && pts.length >= 2) {
-        const f = toScreen(pts[0]);
+        const f = toScreen(pts[0]), c = toScreen(cur);
         ctx.setLineDash([5, 5]); ctx.globalAlpha = 0.5;
         ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(f.x, f.y); ctx.stroke();
       }
       ctx.restore();
-      // segment lengths
       for (let i = 0; i + 1 < pts.length; i++) {
         const a = toScreen(pts[i]), b = toScreen(pts[i + 1]);
         if (dist(a, b) > 40) pill(formatLen(dist(pts[i], pts[i + 1]), prefs.units), (a.x + b.x) / 2, (a.y + b.y) / 2, textAngle(a, b));
       }
       const last = pts[pts.length - 1];
-      const L = dist(last, cur);
-      if (L > 0.01) {
-        const a = toScreen(last);
+      const len = dist(last, cur);
+      if (len > 0.01) {
+        const a = toScreen(last), c = toScreen(cur);
         const ang = (deg(Math.atan2(-(cur.y - last.y), cur.x - last.x)) + 360) % 360;
-        pill(`${formatLen(L, prefs.units)}  ·  ${Math.round(ang * 10) / 10}°`, (a.x + c.x) / 2, (a.y + c.y) / 2 - 16, 0,
-          { bg: COLORS.accent, color: '#fff', font: '600 11px system-ui, sans-serif' });
+        pill(`${formatLen(len, prefs.units)}  ·  ${Math.round(ang * 10) / 10}°`, (a.x + c.x) / 2, (a.y + c.y) / 2 - 16, 0, ACCENT_PILL);
       }
-      for (const p of pts) { const q = toScreen(p); dot5(q, '#fff', COLORS.accent); }
-      if (d.kind === 'poly' && pts.length >= 3 && dist(toScreen(pts[0]), c) < 10) {
+      for (const p of pts) dot5(toScreen(p), '#fff', COLORS.accent);
+      if (d.kind === 'poly' && pts.length >= 3 && dist(toScreen(pts[0]), toScreen(cur)) < 10) {
         const f = toScreen(pts[0]);
         ctx.beginPath(); ctx.arc(f.x, f.y, 9, 0, Math.PI * 2); ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 2; ctx.stroke();
       }
@@ -451,17 +730,35 @@ function drawToolPreview() {
   if (d && d.kind === 'rect' && d.start) {
     const a = d.start, b = d.cursor || a;
     const pts = [a, { x: b.x, y: a.y }, b, { x: a.x, y: b.y }];
-    ctx.save();
-    pathPoly(pts);
-    ctx.fillStyle = 'rgba(37,99,235,0.06)'; ctx.fill();
-    ctx.strokeStyle = COLORS.accent; ctx.lineWidth = Math.max(2, doc.settings.wallThickness * view.scale);
-    ctx.globalAlpha = 0.35; ctx.lineJoin = 'miter'; ctx.stroke();
-    ctx.globalAlpha = 1; ctx.lineWidth = 1.5; ctx.stroke();
-    ctx.restore();
+    roomBand(pts, true);
+    ctx.save(); pathPoly(pts); ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 1.5; ctx.stroke(); ctx.restore();
     const sa = toScreen(a), sb = toScreen(b);
     const wdt = Math.abs(b.x - a.x), hgt = Math.abs(b.y - a.y);
-    if (wdt > 0.01) pill(formatLen(wdt, prefs.units), (sa.x + sb.x) / 2, Math.min(sa.y, sb.y) - 16, 0, { bg: COLORS.accent, color: '#fff', font: '600 11px system-ui, sans-serif' });
-    if (hgt > 0.01) pill(formatLen(hgt, prefs.units), Math.max(sa.x, sb.x) + 14, (sa.y + sb.y) / 2, -Math.PI / 2, { bg: COLORS.accent, color: '#fff', font: '600 11px system-ui, sans-serif' });
+    if (wdt > 0.01) pill(formatLen(wdt, prefs.units), (sa.x + sb.x) / 2, Math.min(sa.y, sb.y) - 16, 0, ACCENT_PILL);
+    if (hgt > 0.01) pill(formatLen(hgt, prefs.units), Math.max(sa.x, sb.x) + 14, (sa.y + sb.y) / 2, -Math.PI / 2, ACCENT_PILL);
+  }
+
+  if (d && d.kind === 'stair' && d.start) {
+    const st = stairFromDrag(d.start, d.cursor || d.start);
+    ctx.save(); ctx.globalAlpha = 0.7; drawStair(st, true, false); ctx.restore();
+    const g = M.stairGeom(st);
+    const a = toScreen(g.at(-st.length / 2, st.width / 2)), b = toScreen(g.at(st.length / 2, st.width / 2));
+    pill(`${formatLen(st.length, prefs.units)} · ${st.steps} steps`, (a.x + b.x) / 2, (a.y + b.y) / 2, textAngle(a, b), ACCENT_PILL);
+  }
+
+  // door / window ghost
+  if (ui.place && !ui.drag) {
+    const o = ui.place;
+    const g = M.openingGeom(doc, o);
+    if (g) {
+      ctx.save(); ctx.globalAlpha = 0.85;
+      const e = g.h + 1 / view.scale;
+      pathPoly([add(g.p1, mul(g.n, e)), add(g.p2, mul(g.n, e)), add(g.p2, mul(g.n, -e)), add(g.p1, mul(g.n, -e))]);
+      ctx.fillStyle = COLORS.bg; ctx.fill();
+      drawOpening(o, g, COLORS.accent);
+      ctx.restore();
+      drawOpeningDims(g, G);
+    }
   }
 
   // split preview
@@ -483,13 +780,13 @@ function drawToolPreview() {
   }
 
   // snap marker
-  if (s && (ui.draw || ui.drag || ['rect', 'poly', 'wall'].includes(ui.tool))) {
+  if (s && (ui.draw || ui.drag || ['rect', 'poly', 'wall', 'stair', 'tape'].includes(ui.tool))) {
     const q = toScreen(s);
     ctx.save();
     ctx.strokeStyle = s.type === 'grid' || s.type === 'free' ? COLORS.muted : COLORS.guide;
     ctx.lineWidth = 1.5;
-    if (s.type === 'vertex') { ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, Math.PI * 2); ctx.stroke(); }
-    else if (s.type === 'wall') { ctx.beginPath(); ctx.moveTo(q.x, q.y - 6); ctx.lineTo(q.x + 6, q.y); ctx.lineTo(q.x, q.y + 6); ctx.lineTo(q.x - 6, q.y); ctx.closePath(); ctx.stroke(); }
+    if (s.type === 'vertex' || s.type === 'corner') { ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, Math.PI * 2); ctx.stroke(); }
+    else if (s.type === 'wall' || s.type === 'face') { ctx.beginPath(); ctx.moveTo(q.x, q.y - 6); ctx.lineTo(q.x + 6, q.y); ctx.lineTo(q.x, q.y + 6); ctx.lineTo(q.x - 6, q.y); ctx.closePath(); ctx.stroke(); }
     else if (!ui.drag) { ctx.beginPath(); ctx.moveTo(q.x - 5, q.y); ctx.lineTo(q.x + 5, q.y); ctx.moveTo(q.x, q.y - 5); ctx.lineTo(q.x, q.y + 5); ctx.stroke(); }
     ctx.restore();
   }
@@ -497,6 +794,27 @@ function drawToolPreview() {
 function dot5(q, fill, stroke) {
   ctx.beginPath(); ctx.arc(q.x, q.y, 3.5, 0, Math.PI * 2);
   ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.stroke();
+}
+
+function drawTape() {
+  const t = ui.tape;
+  if (!t) return;
+  const a = toScreen(t.a), b = toScreen(t.b);
+  ctx.save();
+  ctx.strokeStyle = COLORS.tape; ctx.fillStyle = COLORS.tape; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  const n = norm(perp(sub(b, a)));
+  for (const p of [a, b]) {
+    ctx.beginPath(); ctx.moveTo(p.x + n.x * 7, p.y + n.y * 7); ctx.lineTo(p.x - n.x * 7, p.y - n.y * 7); ctx.stroke();
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  const len = dist(t.a, t.b);
+  if (len > 0.01) {
+    const off = mul(n, -14);
+    pill(formatLen(len, prefs.units), (a.x + b.x) / 2 + off.x, (a.y + b.y) / 2 + off.y, textAngle(a, b),
+      { bg: COLORS.tape, color: '#fff', font: '600 12px system-ui, sans-serif' });
+  }
 }
 
 // ---------------------------------------------------------------- tools
@@ -507,15 +825,22 @@ const HINTS = {
   poly: 'Click each corner. Type a length + Enter for an exact wall (add @45 for an angle). Click the first corner or press Enter to close. Backspace removes the last corner.',
   wall: 'Click to start, click to end. Type a length + Enter for an exact length. Ends when you connect to another wall; Esc stops.',
   split: 'Click a wall where you want to divide it into two walls. You can then drag the new corner to bend it.',
+  door: 'Click a wall to add a door. Drag it along the wall to position it; flip its swing in the panel. Esc when done.',
+  window: 'Click a wall to add a window. Drag it along the wall to position it. Esc when done.',
+  opening: 'Click a wall to add an opening (a doorway with no door). Esc when done.',
+  stair: 'Drag in the direction you walk up to draw a staircase, or click to drop a standard one.',
+  tape: 'Click two points to measure between them. It snaps to corners, wall faces, doors, windows and stairs. Esc clears.',
 };
-
+const insideMode = () => doc.settings.drawBy === 'inside';
+const DRAW_TOOLS = ['rect', 'poly', 'wall', 'split', 'door', 'window', 'opening', 'stair', 'tape'];
 const VIEW_ONLY = matchMedia('(max-width: 900px), (pointer: coarse) and (hover: none)');
 VIEW_ONLY.addEventListener?.('change', () => updateChrome());
 
 function setTool(t) {
   cancelDraw();
   ui.tool = t;
-  ui.splitAt = null;
+  ui.splitAt = null; ui.place = null; ui.snap = null;
+  if (t !== 'tape') ui.tape = null;
   document.querySelectorAll('.tool').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
   updateCursor();
   updateChrome();
@@ -531,20 +856,23 @@ function updateCursor() {
   let c = 'default';
   if (ui.pan || (ui.space && !ui.drag)) c = ui.pan ? 'grabbing' : 'grab';
   else if (ui.tool === 'pan') c = 'grab';
-  else if (['rect', 'poly', 'wall', 'split'].includes(ui.tool)) c = 'crosshair';
+  else if (DRAW_TOOLS.includes(ui.tool)) c = 'crosshair';
+  else if (ui.hover?.handle === 'rotate') c = 'grab';
+  else if (ui.hover?.handle) c = 'ew-resize';
   else if (ui.hover && ui.hover.type !== 'room') c = 'move';
   else if (ui.hover) c = 'pointer';
   canvas.style.cursor = c;
 }
 
-/** Commit a polygon room from a list of world points. */
+/** Commit a polygon room. Points are the inside of the walls (or wall centers, per the plan setting). */
 function finishPoly(points) {
-  const pts = points.filter((p, i) => dist(p, points[(i + 1) % points.length]) > 0.05);
+  let pts = points.filter((p, i) => dist(p, points[(i + 1) % points.length]) > 0.05);
   if (pts.length >= 3 && selfIntersects(pts)) { flash('That shape crosses over itself. Keep going or press Backspace to remove corners.'); return; }
   if (pts.length < 3 || Math.abs(polygonArea(pts)) < 1) { cancelDraw(); render(); return; }
+  if (doc.settings.drawBy === 'inside') pts = Q.offsetPolygon(pts, () => doc.settings.wallThickness / 2);
   const before = snapshot();
   const ids = pts.map(p => M.resolvePoint(doc, p));
-  if (new Set(ids).size !== ids.length) { doc = JSON.parse(before); cancelDraw(); render(); return; }
+  if (new Set(ids).size !== ids.length) { doc = M.upgradeDoc(JSON.parse(before)); cancelDraw(); render(); return; }
   const rid = M.addRoom(doc, ids);
   cancelDraw();
   ui.selection = { type: 'room', id: rid };
@@ -568,6 +896,29 @@ function addWallSegment(p) {
 function finishRect(a, b) {
   if (Math.abs(b.x - a.x) < 1 || Math.abs(b.y - a.y) < 1) { cancelDraw(); render(); return; }
   finishPoly([a, { x: b.x, y: a.y }, b, { x: a.x, y: b.y }]);
+}
+
+function stairFromDrag(a, b) {
+  const len = dist(a, b);
+  const angle = Math.atan2(b.y - a.y, b.x - a.x);
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, width: 36, length: len, steps: Math.max(2, Math.round(len / 10)), angle };
+}
+
+/** Door/window ghost on the wall under the cursor. */
+function placementAt(raw, type, width) {
+  const near = M.wallNear(doc, raw, Math.max(16 / view.scale, 6));
+  if (!near) return null;
+  const w = near.wall;
+  const L = M.wallLength(doc, w);
+  let along = near.t * L;
+  if (prefs.snap && !ui.alt) {
+    const step = gridInfo().minor;
+    along = Math.round(along / step) * step;
+    if (Math.abs(near.t * L - L / 2) < 10 / view.scale) along = L / 2;
+  }
+  const def = M.OPENING_DEFAULTS[type];
+  const swingSide = roomSideOfWall(w) || 1;
+  return { id: '_ghost', type, wall: w.id, offset: along, ...def, width: width ?? def.width, hingeEnd: false, swingSide };
 }
 
 // ---------------------------------------------------------------- pointer input
@@ -605,21 +956,9 @@ canvas.addEventListener('pointerdown', e => {
 
   if (tool === 'select') {
     const hit = hitTest(sx, sy);
-    ui.selection = hit;
+    ui.selection = hit ? { type: hit.type, id: hit.id } : null;
     hideLenInput();
-    if (hit) {
-      const drag = { hit, start: raw, sx, sy, moved: false, before: snapshot() };
-      if (hit.type === 'vertex') {
-        const v = doc.vertices[hit.id];
-        drag.offset = sub(v, raw);
-      } else if (hit.type === 'wall') {
-        const w = doc.walls[hit.id];
-        drag.orig = { a: { ...doc.vertices[w.a] }, b: { ...doc.vertices[w.b] } };
-      } else if (hit.type === 'room') {
-        drag.orig = Object.fromEntries(doc.rooms[hit.id].verts.map(id => [id, { ...doc.vertices[id] }]));
-      }
-      ui.drag = drag;
-    }
+    if (hit) startDrag(hit, raw, sx, sy);
     buildPanel();
     render();
     return;
@@ -636,8 +975,36 @@ canvas.addEventListener('pointerdown', e => {
     return;
   }
 
+  if (['door', 'window', 'opening'].includes(tool)) {
+    const g = placementAt(raw, tool);
+    if (!g) { flash('Doors and windows go on a wall. Click on a wall.'); return; }
+    const before = snapshot();
+    const { id, type, wall, offset, ...props } = g;
+    const oid = M.addOpening(doc, type, wall, offset, props);
+    ui.selection = { type: 'opening', id: oid };
+    ui.place = null;
+    commit(before);
+    return;
+  }
+
+  if (tool === 'stair') {
+    const s = snapPoint(raw, { noWall: true });
+    ui.draw = { kind: 'stair', start: { x: s.x, y: s.y }, cursor: { x: s.x, y: s.y }, downAt: { sx, sy } };
+    render();
+    return;
+  }
+
+  if (tool === 'tape') {
+    const s = snapPoint(raw, { items: true, from: ui.tape?.live ? ui.tape.a : null });
+    const p = { x: s.x, y: s.y };
+    if (!ui.tape || !ui.tape.live) ui.tape = { a: p, b: p, live: true, downAt: { sx, sy } };
+    else { ui.tape.b = p; ui.tape.live = false; }
+    render();
+    return;
+  }
+
   if (tool === 'rect') {
-    const s = snapPoint(raw);
+    const s = snapPoint(raw, { preferFaces: insideMode(), extra: ui.draw ? [ui.draw.start] : [] });
     if (!ui.draw) { ui.draw = { kind: 'rect', start: { x: s.x, y: s.y }, cursor: { x: s.x, y: s.y }, downAt: { sx, sy } }; }
     else finishRect(ui.draw.start, { x: s.x, y: s.y });
     render();
@@ -646,7 +1013,7 @@ canvas.addEventListener('pointerdown', e => {
 
   if (tool === 'poly') {
     const pts = ui.draw?.points || [];
-    const s = snapPoint(raw, { from: pts[pts.length - 1], extra: pts });
+    const s = snapPoint(raw, { from: pts[pts.length - 1], extra: pts, preferFaces: insideMode() });
     const p = { x: s.x, y: s.y };
     if (!ui.draw) { ui.draw = { kind: 'poly', points: [p], cursor: p }; render(); return; }
     if (pts.length >= 3 && dist(toScreen(pts[0]), toScreen(p)) < 10) { finishPoly(pts); return; }
@@ -664,6 +1031,24 @@ canvas.addEventListener('pointerdown', e => {
     addWallSegment(p);
   }
 });
+
+function startDrag(hit, raw, sx, sy) {
+  const drag = { hit, start: raw, sx, sy, moved: false, before: snapshot() };
+  if (hit.type === 'vertex') drag.offset = sub(doc.vertices[hit.id], raw);
+  else if (hit.type === 'wall') {
+    const w = doc.walls[hit.id];
+    drag.orig = { a: { ...doc.vertices[w.a] }, b: { ...doc.vertices[w.b] } };
+  } else if (hit.type === 'room') {
+    drag.orig = Object.fromEntries(doc.rooms[hit.id].verts.map(id => [id, { ...doc.vertices[id] }]));
+  } else if (hit.type === 'opening') {
+    const o = doc.openings[hit.id], g = M.openingGeom(doc, o);
+    drag.grab = dot(sub(raw, g.A), g.d) - g.s;
+    drag.orig = { ...o, s: g.s, width: g.width };
+  } else if (hit.type === 'stair') {
+    drag.orig = { ...doc.stairs[hit.id] };
+  }
+  ui.drag = drag;
+}
 
 canvas.addEventListener('pointermove', e => {
   const sx = e.offsetX, sy = e.offsetY;
@@ -711,8 +1096,7 @@ function hoverUpdate(sx, sy, raw) {
     return;
   }
   if (tool === 'split') {
-    const p = raw;
-    const w = M.wallNear(doc, p, Math.max(12 / view.scale, 1));
+    const w = M.wallNear(doc, raw, Math.max(12 / view.scale, 1));
     if (w) {
       const A = doc.vertices[w.wall.a], B = doc.vertices[w.wall.b];
       const L = dist(A, B);
@@ -720,7 +1104,7 @@ function hoverUpdate(sx, sy, raw) {
       if (prefs.snap && !ui.alt) {
         const step = gridInfo().minor;
         along = Math.round(along / step) * step;
-        if (Math.abs(along - L / 2) < 8 / view.scale) along = L / 2; // easy midpoint
+        if (Math.abs(along - L / 2) < 8 / view.scale) along = L / 2;
       }
       const t = Math.min(0.98, Math.max(0.02, along / L));
       ui.splitAt = { wall: w.wall, t, point: { x: A.x + (B.x - A.x) * t, y: A.y + (B.y - A.y) * t } };
@@ -728,12 +1112,23 @@ function hoverUpdate(sx, sy, raw) {
     render();
     return;
   }
-  if (tool === 'rect') {
-    ui.snap = snapPoint(raw, { extra: ui.draw ? [ui.draw.start] : [] });
+  if (['door', 'window', 'opening'].includes(tool)) {
+    ui.place = placementAt(raw, tool);
+    render();
+    return;
+  }
+  if (tool === 'stair') {
+    ui.snap = snapPoint(raw, { noWall: true, from: ui.draw?.start });
+    if (ui.draw) ui.draw.cursor = { x: ui.snap.x, y: ui.snap.y };
+  } else if (tool === 'tape') {
+    ui.snap = snapPoint(raw, { items: true, from: ui.tape?.live ? ui.tape.a : null });
+    if (ui.tape?.live) ui.tape.b = { x: ui.snap.x, y: ui.snap.y };
+  } else if (tool === 'rect') {
+    ui.snap = snapPoint(raw, { extra: ui.draw ? [ui.draw.start] : [], preferFaces: insideMode() });
     if (ui.draw) ui.draw.cursor = { x: ui.snap.x, y: ui.snap.y };
   } else if (tool === 'poly') {
     const pts = ui.draw?.points || [];
-    ui.snap = snapPoint(raw, { from: pts[pts.length - 1], extra: pts });
+    ui.snap = snapPoint(raw, { from: pts[pts.length - 1], extra: pts, preferFaces: insideMode() });
     if (ui.draw) ui.draw.cursor = { x: ui.snap.x, y: ui.snap.y };
   } else if (tool === 'wall') {
     ui.snap = snapPoint(raw, { from: ui.draw?.start, extra: ui.draw ? [ui.draw.start] : [] });
@@ -749,10 +1144,11 @@ function dragMove(raw, sx, sy) {
   d.moved = true;
   const step = gridInfo().minor;
   const snapping = prefs.snap && !ui.alt;
+  const snapLen = v => (snapping ? Math.round(v / step) * step : v);
   const { hit } = d;
+
   if (hit.type === 'vertex') {
-    const target = add(raw, d.offset);
-    const s = snapPoint(target, { exclude: new Set([hit.id]) });
+    const s = snapPoint(add(raw, d.offset), { exclude: new Set([hit.id]) });
     ui.snap = s;
     Object.assign(doc.vertices[hit.id], { x: s.x, y: s.y });
   } else if (hit.type === 'wall') {
@@ -761,20 +1157,52 @@ function dragMove(raw, sx, sy) {
     let delta;
     if (ui.shift) {
       delta = sub(raw, d.start);
-      if (snapping) delta = { x: Math.round(delta.x / step) * step, y: Math.round(delta.y / step) * step };
+      delta = { x: snapLen(delta.x), y: snapLen(delta.y) };
     } else {
       const n = norm(perp(sub(b, a)));
-      let off = dot(sub(raw, d.start), n);
-      if (snapping) off = Math.round(off / step) * step;
-      delta = mul(n, off);
+      delta = mul(n, snapLen(dot(sub(raw, d.start), n)));
     }
     Object.assign(doc.vertices[w.a], add(a, delta));
     Object.assign(doc.vertices[w.b], add(b, delta));
     ui.snap = null;
   } else if (hit.type === 'room') {
     let delta = sub(raw, d.start);
-    if (snapping) delta = { x: Math.round(delta.x / step) * step, y: Math.round(delta.y / step) * step };
+    delta = { x: snapLen(delta.x), y: snapLen(delta.y) };
     for (const [id, o] of Object.entries(d.orig)) Object.assign(doc.vertices[id], add(o, delta));
+  } else if (hit.type === 'opening') {
+    const o = doc.openings[hit.id];
+    if (hit.handle) {
+      // resize from one end, other end stays put
+      const g = M.openingGeom(doc, o);
+      const fixed = hit.handle === 1 ? d.orig.s + d.orig.width / 2 : d.orig.s - d.orig.width / 2;
+      let along = dot(sub(raw, g.A), g.d);
+      along = snapping ? Math.round(along) : along;
+      let width = Math.max(12, Math.abs(fixed - along));
+      width = Math.min(width, g.L);
+      o.width = width;
+      o.offset = hit.handle === 1 ? fixed - width / 2 : fixed + width / 2;
+    } else {
+      const near = M.wallNear(doc, raw, Math.max(30 / view.scale, 12));
+      if (near) {
+        const w = near.wall;
+        const L = M.wallLength(doc, w);
+        const along = near.t * L - (w.id === d.orig.wall ? d.grab : 0);
+        if (w.id !== o.wall) o.swingSide = roomSideOfWall(w) || 1;
+        o.wall = w.id;
+        o.offset = Math.max(o.width / 2, Math.min(L - o.width / 2, snapLen(along)));
+      }
+    }
+  } else if (hit.type === 'stair') {
+    const st = doc.stairs[hit.id];
+    if (hit.handle === 'rotate') {
+      let a = Math.atan2(raw.y - st.y, raw.x - st.x);
+      if (snapping) a = Math.round(a / rad(15)) * rad(15);
+      st.angle = a;
+    } else {
+      const delta = sub(raw, d.start);
+      st.x = d.orig.x + snapLen(delta.x);
+      st.y = d.orig.y + snapLen(delta.y);
+    }
   }
   render();
 }
@@ -806,17 +1234,39 @@ canvas.addEventListener('pointerup', e => {
     return;
   }
 
+  const moved = downAt => Math.hypot(e.offsetX - downAt.sx, e.offsetY - downAt.sy);
+
+  if (ui.draw && ui.draw.kind === 'stair') {
+    const d = ui.draw;
+    const before = snapshot();
+    const props = moved(d.downAt) > 8 && dist(d.start, d.cursor) >= 24
+      ? stairFromDrag(d.start, d.cursor)
+      : { x: d.start.x, y: d.start.y };
+    const sid = M.addStair(doc, props);
+    cancelDraw();
+    ui.selection = { type: 'stair', id: sid };
+    commit(before);
+    setTool('select');
+    return;
+  }
+
+  if (ui.tape?.live && ui.tape.downAt) {
+    if (moved(ui.tape.downAt) > 6) ui.tape.live = false;
+    ui.tape.downAt = null;
+    render();
+  }
+
   // rectangle: drag-release finishes; a click starts click-click mode
   if (ui.draw && ui.draw.kind === 'rect' && ui.draw.downAt) {
-    const moved = Math.hypot(e.offsetX - ui.draw.downAt.sx, e.offsetY - ui.draw.downAt.sy);
+    const m = moved(ui.draw.downAt);
     ui.draw.downAt = null;
-    if (moved > 6) finishRect(ui.draw.start, ui.draw.cursor);
+    if (m > 6) finishRect(ui.draw.start, ui.draw.cursor);
   }
 });
 
 canvas.addEventListener('pointerleave', () => {
   if (ui.hover) { ui.hover = null; render(); }
-  if (ui.tool === 'split') { ui.splitAt = null; render(); }
+  if (ui.splitAt || ui.place) { ui.splitAt = null; ui.place = null; render(); }
 });
 
 canvas.addEventListener('wheel', e => {
@@ -876,8 +1326,8 @@ lenInput.addEventListener('keydown', e => {
   }
 
   const [lenPart, angPart] = text.split(/\s*[@<]\s*/);
-  const L = parseLen(lenPart, prefs.units);
-  if (!L || L <= 0) { badInput(lenInput); return; }
+  const len = parseLen(lenPart, prefs.units);
+  if (!len || len <= 0) { badInput(lenInput); return; }
   const last = d.kind === 'poly' ? d.points[d.points.length - 1] : d.start;
   let dir;
   if (angPart != null && angPart !== '') {
@@ -888,7 +1338,7 @@ lenInput.addEventListener('keydown', e => {
     const cur = d.cursor || last;
     dir = dist(cur, last) > 1e-6 ? norm(sub(cur, last)) : { x: 1, y: 0 };
   }
-  const p = add(last, mul(dir, L));
+  const p = add(last, mul(dir, len));
   hideLenInput();
   if (d.kind === 'poly') {
     if (d.points.length >= 3 && dist(p, d.points[0]) < 1) { finishPoly(d.points); return; }
@@ -900,7 +1350,7 @@ lenInput.addEventListener('keydown', e => {
 
 // ---------------------------------------------------------------- keyboard
 const isTyping = e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
-const TOOL_KEYS = { v: 'select', h: 'pan', r: 'rect', p: 'poly', w: 'wall', s: 'split' };
+const TOOL_KEYS = { v: 'select', h: 'pan', r: 'rect', p: 'poly', w: 'wall', s: 'split', d: 'door', n: 'window', o: 'opening', t: 'stair', m: 'tape' };
 
 window.addEventListener('keydown', e => {
   if (e.key === 'Alt') { e.preventDefault(); ui.alt = true; refreshSnapPreview(); updateChrome(); }
@@ -919,6 +1369,8 @@ window.addEventListener('keydown', e => {
 
   if (e.key === 'Escape') {
     if (ui.draw) cancelDraw();
+    else if (ui.tape) ui.tape = null;
+    else if (ui.tool !== 'select' && ui.tool !== 'pan') setTool('select');
     else { ui.selection = null; buildPanel(); }
     render(); return;
   }
@@ -959,6 +1411,8 @@ function deleteSelection() {
   if (s.type === 'wall') M.deleteWall(doc, s.id);
   else if (s.type === 'vertex') M.deleteVertex(doc, s.id);
   else if (s.type === 'room') M.deleteRoom(doc, s.id);
+  else if (s.type === 'opening') delete doc.openings[s.id];
+  else if (s.type === 'stair') delete doc.stairs[s.id];
   ui.selection = null;
   commit(before);
 }
@@ -971,7 +1425,7 @@ document.getElementById('zoomOut').onclick = () => zoomAt(0.8, W / 2, H / 2);
 document.getElementById('zoomLabel').onclick = fitView;
 document.querySelectorAll('.tool').forEach(b => (b.onclick = () => setTool(b.dataset.tool)));
 document.querySelectorAll('[data-units]').forEach(b => (b.onclick = () => {
-  prefs.units = b.dataset.units; saveJSON(PREFS_KEY, prefs);
+  prefs.units = b.dataset.units; savePrefs();
   updateChrome(); buildPanel(); render();
 }));
 
@@ -980,16 +1434,20 @@ function updateChrome() {
   redoBtn.disabled = !redoStack.length;
   document.getElementById('zoomLabel').textContent = Math.round(view.scale / 2 * 100) + '%';
   document.querySelectorAll('[data-units]').forEach(b => b.classList.toggle('on', b.dataset.units === prefs.units));
-  document.getElementById('hint').textContent = VIEW_ONLY.matches ? 'Viewing mode: drag to move around, pinch to zoom. Use a computer with a mouse to edit.' : HINTS[ui.tool];
+  if (!flashTimer) document.getElementById('hint').textContent = VIEW_ONLY.matches ? 'Viewing mode: drag to move around, pinch to zoom. Use a computer with a mouse to edit.' : HINTS[ui.tool];
   const snapEl = document.getElementById('snapState');
   snapEl.innerHTML = !prefs.snap ? 'Snapping <b>off</b>' : ui.alt ? 'Snapping <b>paused</b> (Alt)' : 'Snapping <b>on</b> · hold <kbd>Alt</kbd> to turn off';
+  const total = Q.totalArea(doc);
+  const tot = document.getElementById('totals');
+  tot.hidden = !Object.keys(doc.rooms).length;
+  tot.innerHTML = `<span>This floor <b>${formatArea(total, prefs.units)}</b></span><span>Whole house <b>${formatArea(total, prefs.units)}</b></span>`;
 }
 let flashTimer = null;
 function flash(msg) {
   const el = document.getElementById('hint');
   el.textContent = msg; el.classList.add('flash');
   clearTimeout(flashTimer);
-  flashTimer = setTimeout(() => { el.classList.remove('flash'); updateChrome(); }, 3500);
+  flashTimer = setTimeout(() => { flashTimer = null; el.classList.remove('flash'); updateChrome(); }, 3500);
 }
 function updateCoords(p) {
   const f = v => formatLen(v, prefs.units);
@@ -1004,19 +1462,31 @@ const LI = v => formatLenInput(v, prefs.units);
 
 /** Bind a length input: on Enter/blur, parse and call apply(inches). */
 function bindLen(el, apply, { min = 0.01 } = {}) {
+  if (!el) return;
   const go = () => {
     const v = parseLen(el.value, prefs.units);
     if (v == null || v < min) { badInput(el); return; }
     el.classList.remove('bad');
     apply(v);
   };
-  el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); el.blur(); } if (e.key === 'Escape') { buildPanel(); } });
+  el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); el.blur(); } if (e.key === 'Escape') buildPanel(); });
   el.addEventListener('change', go);
 }
+function bindNum(el, apply) {
+  if (!el) return;
+  const go = () => {
+    const v = parseFloat(el.value);
+    if (isNaN(v)) { badInput(el); return; }
+    apply(v);
+  };
+  el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); el.blur(); } if (e.key === 'Escape') buildPanel(); });
+  el.addEventListener('change', go);
+}
+const edit = fn => { const b = snapshot(); fn(); commit(b); };
 
 function visualAngle(a, b) { return (deg(Math.atan2(-(b.y - a.y), b.x - a.x)) + 360) % 360; }
 
-/** Set a wall's length, keeping one end (or the middle) fixed. */
+/** Set a wall's center-line length, keeping one end (or the middle) fixed. */
 function setWallLength(w, newLen, anchor, fromVid) {
   let A = doc.vertices[w.a], B = doc.vertices[w.b];
   if (fromVid && fromVid === w.b) [A, B] = [B, A];
@@ -1029,33 +1499,71 @@ function setWallLength(w, newLen, anchor, fromVid) {
   } else Object.assign(B, add(A, mul(dir, newLen)));
 }
 
+/** Set the inside length of a room's edge i. Corners move, so repeat until the inside face is right. */
+function setInsideLength(room, i, target, anchor = 'start') {
+  const w = M.findWall(doc, room.verts[i], room.verts[(i + 1) % room.verts.length]);
+  if (!w) return;
+  for (let k = 0; k < 8; k++) {
+    const cur = Q.insideEdgeLength(doc, room, i);
+    const diff = target - cur;
+    if (Math.abs(diff) < 0.005) break;
+    setWallLength(w, M.wallLength(doc, w) + diff, anchor, room.verts[i]);
+  }
+}
+
+/** Edge index of a wall within a room's loop. */
+function edgeIndex(room, w) {
+  const n = room.verts.length;
+  for (let i = 0; i < n; i++) {
+    const p = room.verts[i], q = room.verts[(i + 1) % n];
+    if ((p === w.a && q === w.b) || (p === w.b && q === w.a)) return i;
+  }
+  return -1;
+}
+
 let lengthAnchor = 'start';
 
 function buildPanel() {
   const s = ui.selection;
   if (!s) return panelPlan();
-  if (s.type === 'wall') return panelWall(doc.walls[s.id]);
-  if (s.type === 'vertex') return panelVertex(doc.vertices[s.id]);
-  if (s.type === 'room') return panelRoom(doc.rooms[s.id]);
+  const item = collection(s.type)?.[s.id];
+  if (!item) return panelPlan();
+  ({ wall: panelWall, vertex: panelVertex, room: panelRoom, opening: panelOpening, stair: panelStair })[s.type](item);
 }
+
+const toggle = (id, label, on) => `<label class="toggle">${label} <input id="${id}" type="checkbox" ${on ? 'checked' : ''}></label>`;
 
 function panelPlan() {
   const rooms = Object.values(doc.rooms).length, walls = Object.values(doc.walls).length;
+  const total = Q.totalArea(doc);
   panel.innerHTML = `
     <h2>Plan</h2>
     <p class="sub">${rooms} room${rooms === 1 ? '' : 's'} · ${walls} wall${walls === 1 ? '' : 's'}. Select something to edit it.</p>
-    <h3>New walls</h3>
+    <div class="field"><label>This floor</label><span class="readout">${formatArea(total, prefs.units)}</span></div>
+    <div class="field"><label>Whole house</label><span class="readout">${formatArea(total, prefs.units)}</span></div>
+    <p class="note">Floor area is measured inside the walls. More floors arrive in a later phase.</p>
+    <h3>Show on plan</h3>
+    ${toggle('pIn', 'Inside wall lengths', prefs.showInside)}
+    ${toggle('pOut', 'Outside wall lengths', prefs.showOutside)}
+    ${toggle('pDims', 'Room dimensions', prefs.showDims)}
+    ${toggle('pArea', 'Room areas', prefs.showAreas)}
+    <h3>Drawing</h3>
+    <div class="field"><label for="pDrawBy">Rooms trace</label>
+      <select id="pDrawBy">
+        <option value="inside">Inside of walls</option>
+        <option value="center">Center of walls</option>
+      </select></div>
+    <p class="note">“Inside of walls” means the corners you click, and the sizes you type, are the room's inside measurements. Walls are built outward.</p>
     <div class="field"><label for="pWall">Room walls</label><input id="pWall" type="text" value="${esc(LI(doc.settings.wallThickness))}"></div>
     <div class="field"><label for="pPart">Standalone</label><input id="pPart" type="text" value="${esc(LI(doc.settings.partitionThickness))}"></div>
-    <p class="note">Thickness used for walls you draw next.</p>
-    <h3>View</h3>
-    <label class="toggle">Snap to grid &amp; walls <input id="pSnap" type="checkbox" ${prefs.snap ? 'checked' : ''}></label>
-    <label class="toggle">Show wall lengths <input id="pLen" type="checkbox" ${prefs.showLengths ? 'checked' : ''}></label>
+    ${toggle('pSnap', 'Snap to grid &amp; walls', prefs.snap)}
     <h3>Shortcuts</h3>
     <ul class="keys">
       <li>Select / Pan <span><kbd>V</kbd> <kbd>H</kbd></span></li>
       <li>Room / Shape / Wall <span><kbd>R</kbd> <kbd>P</kbd> <kbd>W</kbd></span></li>
       <li>Split wall <kbd>S</kbd></li>
+      <li>Door / Window / Opening <span><kbd>D</kbd> <kbd>N</kbd> <kbd>O</kbd></span></li>
+      <li>Stairs / Tape measure <span><kbd>T</kbd> <kbd>M</kbd></span></li>
       <li>Turn off snapping (hold) <kbd>Alt</kbd></li>
       <li>Lock to 15° angles (hold) <kbd>Shift</kbd></li>
       <li>Pan (hold + drag) <kbd>Space</kbd></li>
@@ -1064,52 +1572,82 @@ function panelPlan() {
       <li>Fit plan to screen <kbd>F</kbd></li>
     </ul>
     <p class="note">While drawing, just start typing a length (like <b>12'6"</b> or <b>3.8m</b>) and press Enter.</p>`;
-  bindLen(panel.querySelector('#pWall'), v => { const b = snapshot(); doc.settings.wallThickness = v; commit(b); });
-  bindLen(panel.querySelector('#pPart'), v => { const b = snapshot(); doc.settings.partitionThickness = v; commit(b); });
-  panel.querySelector('#pSnap').onchange = e => { prefs.snap = e.target.checked; saveJSON(PREFS_KEY, prefs); updateChrome(); };
-  panel.querySelector('#pLen').onchange = e => { prefs.showLengths = e.target.checked; saveJSON(PREFS_KEY, prefs); render(); };
+  const pref = (id, key) => (panel.querySelector('#' + id).onchange = e => { prefs[key] = e.target.checked; savePrefs(); updateChrome(); render(); });
+  pref('pIn', 'showInside'); pref('pOut', 'showOutside'); pref('pDims', 'showDims'); pref('pArea', 'showAreas'); pref('pSnap', 'snap');
+  const drawBy = panel.querySelector('#pDrawBy');
+  drawBy.value = doc.settings.drawBy;
+  drawBy.onchange = () => edit(() => (doc.settings.drawBy = drawBy.value));
+  bindLen(panel.querySelector('#pWall'), v => edit(() => (doc.settings.wallThickness = v)));
+  bindLen(panel.querySelector('#pPart'), v => edit(() => (doc.settings.partitionThickness = v)));
+}
+
+function anchorSelect() {
+  return `<div class="field"><label for="wAnchor">Keep fixed</label>
+      <select id="wAnchor"><option value="start">Start corner</option><option value="end">End corner</option><option value="center">Middle</option></select></div>`;
+}
+function bindAnchor() {
+  const sel = panel.querySelector('#wAnchor');
+  sel.value = lengthAnchor;
+  sel.onchange = () => (lengthAnchor = sel.value);
 }
 
 function panelWall(w) {
   const A = doc.vertices[w.a], B = doc.vertices[w.b];
   const rooms = M.roomsUsingWall(doc, w.id);
+  const G = wallGeometry();
+  const inside = rooms.map(r => ({ r, i: edgeIndex(r, w) })).filter(x => x.i >= 0).map(x => ({ ...x, len: Q.insideEdgeLength(doc, x.r, x.i) }));
+  let outside = null;
+  if (rooms.length === 1) {
+    const side = roomSideOfWall(w);
+    const f = side > 0 ? G.faces[w.id].minus : G.faces[w.id].plus;
+    outside = dist(f[0], f[1]);
+  }
+  const first = inside[0];
   panel.innerHTML = `
     <h2>${rooms.length ? 'Wall' : 'Standalone wall'}</h2>
     <p class="sub">${rooms.length ? 'Part of ' + rooms.map(r => esc(r.name)).join(' and ') : 'Not part of a room (half wall, partition…)'}</p>
-    <div class="field"><label for="wLen">Length</label><input id="wLen" type="text" value="${esc(LI(dist(A, B)))}"></div>
-    <div class="field"><label for="wAnchor">Keep fixed</label>
-      <select id="wAnchor">
-        <option value="start">Start corner</option>
-        <option value="end">End corner</option>
-        <option value="center">Middle</option>
-      </select></div>
+    <div class="field"><label for="wLen">${first ? 'Inside length' : 'Length'}</label><input id="wLen" type="text" value="${esc(LI(first ? first.len : dist(A, B)))}"></div>
+    ${anchorSelect()}
+    ${inside.slice(1).map(x => `<div class="field"><label>Inside, ${esc(x.r.name)}</label><span class="readout">${L(x.len)}</span></div>`).join('')}
+    ${first && inside.length === 1 ? '' : ''}
+    ${outside != null ? `<div class="field"><label>Outside</label><span class="readout">${L(outside)}</span></div>` : ''}
+    <div class="field"><label>Center line</label><span class="readout">${L(dist(A, B))}</span></div>
     <div class="field"><label for="wAng">Angle</label><input id="wAng" type="text" value="${Math.round(visualAngle(A, B) * 100) / 100}°"></div>
     <div class="field"><label for="wThick">Thickness</label><input id="wThick" type="text" value="${esc(LI(w.thickness))}"></div>
-    <p class="note">Lengths are measured along the center of the wall. Connected walls stretch to stay attached.</p>
+    ${first ? `<p class="note">Inside length is measured along the face inside ${esc(first.r.name)}, the way you'd measure with a tape.</p>` : ''}
     <div class="btn-row">
+      <button class="btn" id="wDoor">Add door</button>
+      <button class="btn" id="wWin">Add window</button>
       <button class="btn" id="wSplit">Split in half</button>
       <button class="btn danger" id="wDel">Delete</button>
     </div>`;
-  const anchorSel = panel.querySelector('#wAnchor');
-  anchorSel.value = lengthAnchor;
-  anchorSel.onchange = () => (lengthAnchor = anchorSel.value);
-  bindLen(panel.querySelector('#wLen'), v => { const b = snapshot(); setWallLength(w, v, lengthAnchor); commit(b); });
+  bindAnchor();
+  bindLen(panel.querySelector('#wLen'), v => edit(() => {
+    if (first) {
+      const anchor = lengthAnchor;
+      // anchor names refer to the wall's own start/end; translate to the room's direction
+      const fromVid = first.r.verts[first.i];
+      const roomAnchor = anchor === 'center' ? 'center' : (fromVid === w.a) === (anchor === 'start') ? 'start' : 'end';
+      setInsideLength(first.r, first.i, v, roomAnchor);
+    } else setWallLength(w, v, lengthAnchor);
+  }));
   const ang = panel.querySelector('#wAng');
-  const applyAng = () => {
-    const a = parseFloat(ang.value);
-    if (isNaN(a)) { badInput(ang); return; }
-    const b = snapshot();
+  bindNum(ang, a => edit(() => {
     const len = dist(A, B);
     const dir = { x: Math.cos(rad(a)), y: -Math.sin(rad(a)) };
     if (lengthAnchor === 'end') Object.assign(A, sub(B, mul(dir, len)));
     else if (lengthAnchor === 'center') { const m = mul(add(A, B), 0.5); Object.assign(A, sub(m, mul(dir, len / 2))); Object.assign(B, add(m, mul(dir, len / 2))); }
     else Object.assign(B, add(A, mul(dir, len)));
-    commit(b);
-  };
-  ang.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); applyAng(); ang.blur(); } });
-  ang.addEventListener('change', applyAng);
-  bindLen(panel.querySelector('#wThick'), v => { const b = snapshot(); w.thickness = v; commit(b); });
-  panel.querySelector('#wSplit').onclick = () => { const b = snapshot(); const vid = M.splitWall(doc, w.id, 0.5); ui.selection = { type: 'vertex', id: vid }; commit(b); };
+  }));
+  bindLen(panel.querySelector('#wThick'), v => edit(() => (w.thickness = v)));
+  const addOn = type => edit(() => {
+    const L0 = dist(A, B);
+    const oid = M.addOpening(doc, type, w.id, L0 / 2, { swingSide: roomSideOfWall(w) || 1 });
+    ui.selection = { type: 'opening', id: oid };
+  });
+  panel.querySelector('#wDoor').onclick = () => addOn('door');
+  panel.querySelector('#wWin').onclick = () => addOn('window');
+  panel.querySelector('#wSplit').onclick = () => edit(() => { const vid = M.splitWall(doc, w.id, 0.5); ui.selection = { type: 'vertex', id: vid }; });
   panel.querySelector('#wDel').onclick = deleteSelection;
 }
 
@@ -1131,26 +1669,27 @@ function panelVertex(v) {
     ${angleInfo}
     <div class="btn-row"><button class="btn danger" id="vDel">Delete corner</button></div>
     <p class="note">Deleting a corner joins the walls on either side into one straight wall.</p>`;
-  bindLen(panel.querySelector('#vX'), x => { const b = snapshot(); v.x = x; commit(b); }, { min: -1e9 });
-  bindLen(panel.querySelector('#vY'), y => { const b = snapshot(); v.y = y; commit(b); }, { min: -1e9 });
+  bindLen(panel.querySelector('#vX'), x => edit(() => (v.x = x)), { min: -1e9 });
+  bindLen(panel.querySelector('#vY'), y => edit(() => (v.y = y)), { min: -1e9 });
   panel.querySelector('#vDel').onclick = deleteSelection;
 }
 
 const DIRS = ['E', 'NE', 'N', 'NW', 'W', 'SW', 'S', 'SE'];
 function panelRoom(r) {
-  const pts = M.roomPoints(doc, r);
-  const area = Math.abs(polygonArea(pts));
+  const inner = Q.roomInterior(doc, r);
+  const dims = Q.roomDims(inner);
   let perim = 0;
   const rows = r.verts.map((vid, i) => {
     const nid = r.verts[(i + 1) % r.verts.length];
     const A = doc.vertices[vid], B = doc.vertices[nid];
     const w = M.findWall(doc, vid, nid);
-    const len = dist(A, B);
+    const e = inner.edges[i];
+    const len = dist(e.a, e.b);
     perim += len;
     const dir = DIRS[Math.round(visualAngle(A, B) / 45) % 8];
     return `<div class="wall-row" data-wid="${w ? w.id : ''}" data-i="${i}">
       <span class="num">${i + 1}</span><span class="dir">${dir} wall</span>
-      <input type="text" value="${esc(LI(len))}" aria-label="Wall ${i + 1} length"></div>`;
+      <input type="text" value="${esc(LI(len))}" aria-label="Wall ${i + 1} inside length"></div>`;
   }).join('');
   const thick = M.roomWallIds(doc, r).map(id => doc.walls[id].thickness);
   const sameThick = thick.every(t => Math.abs(t - thick[0]) < 1e-6);
@@ -1158,31 +1697,82 @@ function panelRoom(r) {
     <h2>Room</h2>
     <p class="sub">Drag inside the room to move it.</p>
     <div class="field"><label for="rName">Name</label><input id="rName" type="text" value="${esc(r.name)}"></div>
-    <div class="field"><label>Floor area</label><span class="readout">${formatArea(area, prefs.units)}</span></div>
+    <div class="field"><label>Floor area</label><span class="readout">${formatArea(inner.area, prefs.units)}</span></div>
+    <div class="field"><label>Size</label><span class="readout">${L(dims.w)} × ${L(dims.d)}</span></div>
     <div class="field"><label>Perimeter</label><span class="readout">${L(perim)}</span></div>
     <div class="field"><label for="rThick">Wall thickness</label><input id="rThick" type="text" value="${sameThick ? esc(LI(thick[0])) : ''}" placeholder="mixed"></div>
-    <h3>Walls</h3>
+    <h3>Inside wall lengths</h3>
     ${rows}
     <p class="note">Going around the room in order: changing a length keeps the wall's first corner in place and moves the next one.</p>
     <div class="btn-row"><button class="btn danger" id="rDel">Delete room</button></div>`;
   const name = panel.querySelector('#rName');
-  const applyName = () => { if (name.value.trim() && name.value !== r.name) { const b = snapshot(); r.name = name.value.trim(); commit(b); } };
+  const applyName = () => { if (name.value.trim() && name.value !== r.name) edit(() => (r.name = name.value.trim())); };
   name.addEventListener('keydown', e => { if (e.key === 'Enter') { applyName(); name.blur(); } });
   name.addEventListener('change', applyName);
-  bindLen(panel.querySelector('#rThick'), v => { const b = snapshot(); M.roomWallIds(doc, r).forEach(id => (doc.walls[id].thickness = v)); commit(b); });
+  bindLen(panel.querySelector('#rThick'), v => edit(() => M.roomWallIds(doc, r).forEach(id => (doc.walls[id].thickness = v))));
   panel.querySelectorAll('.wall-row').forEach(row => {
     const wid = row.dataset.wid, i = +row.dataset.i;
     row.onmouseenter = () => { ui.hoverWall = wid; render(); };
     row.onmouseleave = () => { ui.hoverWall = null; render(); };
-    bindLen(row.querySelector('input'), v => {
-      const w = doc.walls[wid];
-      if (!w) return;
-      const b = snapshot();
-      setWallLength(w, v, 'start', r.verts[i]);
-      commit(b);
-    });
+    bindLen(row.querySelector('input'), v => { if (doc.walls[wid]) edit(() => setInsideLength(r, i, v)); });
   });
   panel.querySelector('#rDel').onclick = deleteSelection;
+}
+
+const OPENING_NAMES = { door: 'Door', window: 'Window', opening: 'Opening' };
+function panelOpening(o) {
+  const g = M.openingGeom(doc, o);
+  const dims = openingDims(g, wallGeometry());
+  panel.innerHTML = `
+    <h2>${OPENING_NAMES[o.type]}</h2>
+    <p class="sub">Drag it along the wall, or onto another wall. Drag the square handles to resize.</p>
+    <div class="field"><label for="oType">Type</label>
+      <select id="oType"><option value="door">Door</option><option value="window">Window</option><option value="opening">Opening (no door)</option></select></div>
+    <div class="field"><label for="oW">Width</label><input id="oW" type="text" value="${esc(LI(g.width))}"></div>
+    <div class="field"><label for="oH">Height</label><input id="oH" type="text" value="${esc(LI(o.height))}"></div>
+    ${o.type === 'window' ? `<div class="field"><label for="oSill">Sill height</label><input id="oSill" type="text" value="${esc(LI(o.sill))}"></div>` : ''}
+    <h3>Position</h3>
+    <div class="field"><label for="oLeft">Gap, one side</label><input id="oLeft" type="text" value="${esc(LI(Math.max(0, dims.left)))}"></div>
+    <div class="field"><label for="oRight">Gap, other side</label><input id="oRight" type="text" value="${esc(LI(Math.max(0, dims.right)))}"></div>
+    <p class="note">Measured from the inside corners of the wall to the edge of the ${o.type}. The orange lines on the plan show which is which.</p>
+    ${o.type === 'door' ? `<div class="btn-row"><button class="btn" id="oSwing">Flip in / out</button><button class="btn" id="oHinge">Flip hinge side</button></div>` : ''}
+    <div class="btn-row"><button class="btn" id="oCenter">Center on wall</button><button class="btn danger" id="oDel">Delete</button></div>`;
+  const type = panel.querySelector('#oType');
+  type.value = o.type;
+  type.onchange = () => edit(() => {
+    const keepWidth = o.width;
+    Object.assign(o, M.OPENING_DEFAULTS[type.value], { type: type.value, width: keepWidth });
+  });
+  bindLen(panel.querySelector('#oW'), v => edit(() => (o.width = Math.min(v, g.L))));
+  bindLen(panel.querySelector('#oH'), v => edit(() => (o.height = v)));
+  bindLen(panel.querySelector('#oSill'), v => edit(() => (o.sill = v)), { min: 0 });
+  bindLen(panel.querySelector('#oLeft'), v => edit(() => (o.offset = g.s + (v - dims.left))), { min: 0 });
+  bindLen(panel.querySelector('#oRight'), v => edit(() => (o.offset = g.s - (v - dims.right))), { min: 0 });
+  if (o.type === 'door') {
+    panel.querySelector('#oSwing').onclick = () => edit(() => (o.swingSide = -(o.swingSide || 1)));
+    panel.querySelector('#oHinge').onclick = () => edit(() => (o.hingeEnd = !o.hingeEnd));
+  }
+  panel.querySelector('#oCenter').onclick = () => edit(() => (o.offset = dot(sub(mul(add(dims.face[0], dims.face[1]), 0.5), g.A), g.d)));
+  panel.querySelector('#oDel').onclick = deleteSelection;
+}
+
+function panelStair(st) {
+  const angle = (deg(-st.angle) + 360) % 360;
+  panel.innerHTML = `
+    <h2>Stairs</h2>
+    <p class="sub">Straight run. The arrow points up. Drag to move; drag the round handle to turn it.</p>
+    <div class="field"><label for="sW">Width</label><input id="sW" type="text" value="${esc(LI(st.width))}"></div>
+    <div class="field"><label for="sL">Length</label><input id="sL" type="text" value="${esc(LI(st.length))}"></div>
+    <div class="field"><label for="sN">Steps</label><input id="sN" type="number" min="2" max="40" value="${st.steps}"></div>
+    <div class="field"><label>Tread depth</label><span class="readout">${L(st.length / st.steps)}</span></div>
+    <div class="field"><label for="sA">Direction</label><input id="sA" type="text" value="${Math.round(angle * 10) / 10}°"></div>
+    <div class="btn-row"><button class="btn" id="sFlip">Flip up / down</button><button class="btn danger" id="sDel">Delete</button></div>`;
+  bindLen(panel.querySelector('#sW'), v => edit(() => (st.width = v)));
+  bindLen(panel.querySelector('#sL'), v => edit(() => (st.length = v)));
+  bindNum(panel.querySelector('#sN'), v => edit(() => (st.steps = Math.max(2, Math.min(40, Math.round(v))))));
+  bindNum(panel.querySelector('#sA'), a => edit(() => (st.angle = -rad(a))));
+  panel.querySelector('#sFlip').onclick = () => edit(() => (st.angle += Math.PI));
+  panel.querySelector('#sDel').onclick = deleteSelection;
 }
 
 // ---------------------------------------------------------------- start
