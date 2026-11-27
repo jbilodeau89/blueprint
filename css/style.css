@@ -176,6 +176,32 @@ kbd {
 input[type=range] { width: 100%; accent-color: var(--accent); }
 .btn:disabled { opacity: .45; cursor: default; }
 
+/* ---------- 3D view ---------- */
+.view3d { position: absolute; inset: 0; z-index: 3; background: #e9edf2; }
+.view3d[hidden] { display: none; }
+.view3d canvas { display: block; touch-action: none; }
+.bar3d {
+  position: absolute; left: 0; right: 0; margin: 0 auto; width: fit-content; bottom: 14px; z-index: 2; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
+  max-width: calc(100% - 16px); padding: 6px; background: rgba(255,255,255,.95); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.12);
+}
+.seg3d { display: flex; background: var(--bg); border-radius: 8px; padding: 2px; }
+.seg3d button, .chip3d { height: 34px; padding: 0 12px; border: 0; border-radius: 6px; background: none; color: var(--muted); white-space: nowrap; touch-action: manipulation; }
+.seg3d button.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.1); }
+.chip3d { border: 1px solid var(--border); background: var(--surface); }
+.chip3d.on { background: var(--accent-soft); color: var(--accent); border-color: #bfd0fb; }
+.hint3d { position: absolute; right: 12px; top: 12px; max-width: 300px; padding: 8px 10px; border-radius: 8px; background: rgba(31,36,48,.82); color: #fff; font-size: 12px; line-height: 1.45; pointer-events: none; }
+.hint3d:empty { display: none; }
+.dpad { position: absolute; left: 16px; bottom: 80px; display: grid; grid-template-columns: repeat(3, 52px); grid-template-rows: repeat(2, 52px); gap: 6px; z-index: 2; }
+.dpad[hidden] { display: none; }
+.dpad button { width: 52px; height: 52px; border: 1px solid var(--border); border-radius: 12px; background: rgba(255,255,255,.92); font-size: 18px; color: var(--text); touch-action: none; user-select: none; -webkit-user-select: none; }
+.dpad button:active { background: var(--accent-soft); }
+.dpad [data-m=f] { grid-column: 2; grid-row: 1; }
+.dpad [data-m=l] { grid-column: 1; grid-row: 2; }
+.dpad [data-m=b] { grid-column: 2; grid-row: 2; }
+.dpad [data-m=r] { grid-column: 3; grid-row: 2; }
+body.mode-3d .toolbar .tool:not(#view3dBtn), body.mode-3d .toolbar .tool-sep, body.mode-3d .totals, body.mode-3d #snapState, body.mode-3d #coords, body.mode-3d .draw-bar { display: none !important; }
+body.mode-3d .floorbar { z-index: 5; }
+
 /* ---------- furniture library ---------- */
 .library {
   position: absolute; left: 0; top: 0; bottom: 0; z-index: 9; width: 290px; display: flex; flex-direction: column;
@@ -306,5 +332,10 @@ body { height: 100dvh; }
   .lib-form .field input { height: 40px; font-size: 16px; }
   .swatch { width: 32px; height: 32px; }
   .empty-hint .desk { display: none; }
+  .bar3d { bottom: 10px; gap: 6px; }
+  .seg3d button, .chip3d { height: 36px; padding: 0 9px; font-size: 12.5px; }
+  .hint3d { left: 8px; right: 8px; top: 52px; max-width: none; text-align: center; }
+  .dpad { bottom: 140px; }
+  body.mode-3d .panel { display: none; }
   .empty-hint .phone { display: inline; }
 }

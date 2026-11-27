@@ -81,6 +81,10 @@
         <svg viewBox="0 0 24 24"><path d="M5 11V8a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3"/><path d="M3 13a2 2 0 0 1 4 0v2h10v-2a2 2 0 0 1 4 0v4H3z"/><path d="M5 17v2M19 17v2"/></svg><span>Furniture</span>
       </button>
       <div class="tool-sep"></div>
+      <button class="tool" id="view3dBtn" title="3D view">
+        <svg viewBox="0 0 24 24"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></svg><span>3D</span>
+      </button>
+      <div class="tool-sep"></div>
       <button class="tool" data-tool="tape" title="Tape measure (M)">
         <svg viewBox="0 0 24 24"><path d="M3 17 17 3l4 4L7 21z"/><path d="m7 13 2 2M10 10l2 2M13 7l2 2"/></svg><span>Measure</span>
       </button>
@@ -88,6 +92,21 @@
 
     <main class="stage" id="stage">
       <canvas id="plan"></canvas>
+      <div class="view3d" id="view3d" hidden>
+        <div class="bar3d" id="bar3d">
+          <div class="seg3d" data-group="mode"><button data-v="orbit" class="on">Look around</button><button data-v="walk">Walk through</button></div>
+          <div class="seg3d" data-group="walls"><button data-v="full" class="on">Walls</button><button data-v="low">Cut away</button><button data-v="off">No walls</button></div>
+          <button class="chip3d" id="ceil3d">Ceiling</button>
+          <button class="chip3d" id="reset3d" title="Reset the view">Reset</button>
+        </div>
+        <div class="dpad" id="dpad" hidden>
+          <button data-m="f" aria-label="Walk forward">▲</button>
+          <button data-m="l" aria-label="Turn left">◀</button>
+          <button data-m="b" aria-label="Walk back">▼</button>
+          <button data-m="r" aria-label="Turn right">▶</button>
+        </div>
+        <div class="hint3d" id="hint3d"></div>
+      </div>
       <div class="floorbar" id="floorTabs" role="tablist" aria-label="Floors"></div>
       <div class="totals" id="totals" hidden></div>
       <section class="library" id="library" hidden aria-label="Furniture library">

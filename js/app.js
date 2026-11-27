@@ -117,6 +117,7 @@ function commit(before) {
   afterChange();
 }
 function afterChange() {
+  if (mode3d) refresh3D();
   validateSelection();
   persist();
   updateChrome();
@@ -1816,6 +1817,10 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Alt') { e.preventDefault(); ui.alt = true; refreshSnapPreview(); updateChrome(); }
   if (e.key === 'Shift') { ui.shift = true; refreshSnapPreview(); }
   if (isTyping(e)) return;
+  if (mode3d) {
+    if (e.key === 'Escape') { if (view3d.mode === 'walk') set3DMode('orbit'); else close3D(); }
+    return; // the 3D view handles its own keys
+  }
   const mod = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
 
@@ -2024,6 +2029,7 @@ function edgeIndex(room, w) {
 let lengthAnchor = 'start';
 
 function buildPanel() {
+  if (mode3d) { panel3D(); return; }
   const s = ui.selection;
   const item = s && collection(s.type)?.[s.id];
   if (!item) panelPlan();
@@ -3158,6 +3164,113 @@ async function exportPDF(floors) {
   });
   const name = floors.length > 1 ? Files.safeName(project.name) : `${Files.safeName(project.name)} - ${Files.safeName(floors[0].name)}`;
   pdf.save(`${name}.pdf`);
+}
+
+// ---------------------------------------------------------------- 3D view
+let view3d = null, mode3d = false, hint3dTimer = null;
+const v3el = document.getElementById('view3d');
+const data3d = () => ({ floor: doc, G: wallGeometry(doc) });
+function refresh3D() { if (mode3d && view3d) view3d.show(data3d()); }
+
+async function open3D() {
+  if (!view3d) {
+    try {
+      flash('Building the 3D view…', true);
+      const mod = await import('./view3d.js');
+      view3d = new mod.View3D(v3el);
+    } catch (err) {
+      console.error(err);
+      flash('The 3D view could not start in this browser.');
+      return;
+    }
+  }
+  cancelDraw();
+  if (ui.tool !== 'select') setTool('select');
+  if (libraryOpen()) closeLibrary();
+  closeSheet();
+  ui.selection = null;
+  mode3d = true;
+  document.body.classList.add('mode-3d');
+  const b = document.getElementById('view3dBtn');
+  b.classList.add('on'); b.querySelector('span').textContent = '2D plan';
+  view3d.show(data3d());
+  document.getElementById('tip').classList.remove('show');
+  update3DBar();
+  show3DHint();
+  buildPanel();
+  document.getElementById('hint').textContent = 'You are in the 3D view. Changes are made in the 2D plan.';
+}
+function close3D() {
+  if (!mode3d) return;
+  mode3d = false;
+  view3d.hide();
+  document.body.classList.remove('mode-3d');
+  const b = document.getElementById('view3dBtn');
+  b.classList.remove('on'); b.querySelector('span').textContent = '3D';
+  updateChrome(); buildPanel(); render();
+}
+onTap(document.getElementById('view3dBtn'), () => (mode3d ? close3D() : open3D()));
+
+const touchish = () => ui.touch || phoneLayout.matches || matchMedia('(pointer: coarse)').matches;
+function set3DMode(m) {
+  view3d.setMode(m);
+  update3DBar();
+  show3DHint();
+}
+function update3DBar() {
+  const bar = document.getElementById('bar3d');
+  bar.querySelectorAll('.seg3d[data-group=mode] button').forEach(b => b.classList.toggle('on', b.dataset.v === view3d.mode));
+  bar.querySelectorAll('.seg3d[data-group=walls] button').forEach(b => b.classList.toggle('on', b.dataset.v === view3d.walls));
+  document.getElementById('ceil3d').classList.toggle('on', view3d.ceiling);
+  document.getElementById('dpad').hidden = !(view3d.mode === 'walk' && touchish());
+}
+function show3DHint() {
+  const el = document.getElementById('hint3d');
+  const walk = view3d.mode === 'walk';
+  el.textContent = touchish()
+    ? (walk ? 'Use the arrows to walk and turn. Drag to look around.' : 'Drag to turn the view. Pinch to zoom, two fingers to move.')
+    : (walk ? 'Walk with W A S D or the arrow keys. Drag to look around. Hold Shift to go faster. Esc stops walking.'
+      : 'Drag to turn the view. Right-drag (or Shift-drag) to move. Scroll to zoom.');
+  clearTimeout(hint3dTimer);
+  hint3dTimer = setTimeout(() => (el.textContent = ''), 7000);
+}
+document.querySelectorAll('#bar3d .seg3d button').forEach(b => onTap(b, () => {
+  const group = b.parentElement.dataset.group;
+  if (group === 'mode') set3DMode(b.dataset.v);
+  else { view3d.setWalls(b.dataset.v); update3DBar(); }
+}));
+onTap(document.getElementById('ceil3d'), () => { view3d.setCeiling(!view3d.ceiling); update3DBar(); });
+onTap(document.getElementById('reset3d'), () => { if (view3d.mode === 'walk') set3DMode('orbit'); else view3d.frame(); });
+document.querySelectorAll('#dpad button').forEach(b => {
+  const set = on => {
+    const m = view3d.walk.move, k = b.dataset.m;
+    if (k === 'f') m.f = on ? 1 : 0;
+    if (k === 'b') m.f = on ? -1 : 0;
+    if (k === 'l') m.turn = on ? 1 : 0;
+    if (k === 'r') m.turn = on ? -1 : 0;
+  };
+  b.addEventListener('pointerdown', e => { e.preventDefault(); b.setPointerCapture(e.pointerId); set(true); });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, () => set(false));
+  b.addEventListener('contextmenu', e => e.preventDefault());
+});
+
+function panel3D() {
+  panel.innerHTML = `
+    <h2>3D view · ${esc(doc.name)}</h2>
+    <p class="sub">Built from your plan: walls rise to this floor's ceiling height (${L(doc.ceiling)}), with doors and windows cut in. Furniture uses each piece's height.</p>
+    <h3>Getting around</h3>
+    <ul class="keys">
+      <li>Turn the view <span>drag</span></li>
+      <li>Move the view <span>right-drag</span></li>
+      <li>Zoom <span>scroll</span></li>
+      <li>Walk <span><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / arrows</span></li>
+      <li>Look around while walking <span>drag</span></li>
+      <li>Stop walking / back to 2D <kbd>Esc</kbd></li>
+    </ul>
+    <p class="note">Use the bar at the bottom to switch between looking around and walking through, cut the walls away for a dollhouse view, or add the ceiling.</p>
+    <p class="note">To change ceiling height, floors, colors or furniture, go back to the 2D plan. The 3D view updates to match.</p>
+    <div class="btn-row"><button class="btn primary" id="back2d">Back to 2D plan</button></div>`;
+  onTap(panel.querySelector('#back2d'), close3D);
 }
 
 // ---------------------------------------------------------------- start

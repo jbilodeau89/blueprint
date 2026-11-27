@@ -41,6 +41,14 @@ A free floor plan and room design app that runs entirely in your browser. No log
 
 PDF reading and making use the bundled open-source libraries PDF.js and jsPDF (in `vendor/`, with their licenses). Nothing is uploaded anywhere.
 
+## 3D view (Phase 5)
+
+- The **3D** button in the toolbar turns the floor you're on into a 3D model: walls rise to the floor's ceiling height (set in the floor settings), doors and windows are cut in at their real heights and sill heights (doors stand mostly open, windows have glass), furniture appears as simple shapes at each piece's height (wall cabinets hang at their mounting height), stairs climb to the ceiling, and floor and wall colors carry over.
+- **Look around:** drag to orbit, right-drag (or Shift-drag) to move, scroll or pinch to zoom.
+- **Walk through:** W A S D or the arrow keys to walk (left/right arrows turn), drag to look, Shift to go faster, Esc to stop. On a phone, on-screen arrows walk and turn and dragging looks around. Walls stop you; doorways and openings let you through.
+- **Dollhouse:** “Cut away” lowers the walls to 3′, “No walls” hides them. The ceiling can be switched on.
+- Built with the bundled open-source Three.js (MIT).
+
 ## On a phone or tablet
 
 Everything works by touch:
