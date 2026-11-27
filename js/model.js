@@ -13,6 +13,7 @@ export function newDoc() {
     rooms: {},
     openings: {},
     stairs: {},
+    furniture: {},
     settings: { wallThickness: 5, partitionThickness: 4, drawBy: 'inside' },
   };
 }
@@ -24,6 +25,7 @@ export function upgradeDoc(d) {
   doc.settings = Object.assign(newDoc().settings, d.settings || {});
   doc.openings ||= {};
   doc.stairs ||= {};
+  doc.furniture ||= {};
   return doc;
 }
 
@@ -91,6 +93,26 @@ export function addStair(doc, props) {
   const id = uid(doc, 's');
   doc.stairs[id] = { id, x: 0, y: 0, width: 36, length: 130, steps: 13, angle: -Math.PI / 2, ...props };
   return id;
+}
+
+// ---------------------------------------------------------------- furniture
+export function addFurniture(doc, def, x, y, props = {}) {
+  const id = uid(doc, 'f');
+  doc.furniture[id] = {
+    id, kind: def.key, name: def.name, shape: def.shape, category: def.category,
+    w: def.w, d: def.d, h: def.h, color: def.color, mount: def.mount || 0,
+    x, y, angle: 0, locked: false, ...props,
+  };
+  return id;
+}
+
+/** Corners of a piece of furniture; u runs along its width, v along its depth (towards the front). */
+export function furnGeom(f) {
+  const u = { x: Math.cos(f.angle), y: Math.sin(f.angle) };
+  const v = { x: -u.y, y: u.x };
+  const at = (a, b) => ({ x: f.x + u.x * a + v.x * b, y: f.y + u.y * a + v.y * b });
+  const hw = f.w / 2, hd = f.d / 2;
+  return { u, v, at, corners: [at(-hw, -hd), at(hw, -hd), at(hw, hd), at(-hw, hd)] };
 }
 
 export function stairGeom(st) {

@@ -21,6 +21,17 @@ A free floor plan and room design app that runs entirely in your browser. No log
 - **Measurements:** inside wall lengths, outside wall lengths (joined into straight runs across the house), room dimensions and room areas, each switchable in the Plan panel. Total square footage is shown for the floor and the whole house.
 - **Tape measure (M):** click two points. Snaps to corners, wall faces, doors, windows and stairs.
 
+## Furniture and design (Phase 3)
+
+- **Furniture (L):** a library of simple top-down pieces in seven categories (living, bedroom, kitchen, bath, dining, office, outdoor), each at a realistic size. Includes old-house favourites like an upright and grand piano, clawfoot tub and wood stove. Search by name.
+- On a computer, drag a piece onto the plan or click it to drop it in the middle. On a phone, tap it.
+- Pieces snap flush against walls (and into corners) when lined up with them. Drag the round handle to turn a piece in 15° steps (hold Alt for any angle), or use `[` `]`. Arrow keys nudge (Shift for a foot).
+- The panel sets name, width, depth, height, rotation and color, and has **Lock**, **Duplicate** (Ctrl+D) and **Delete**.
+- **Custom pieces:** “Make a custom piece” in the library with name, width, depth, height and color. They're saved in this browser's library for any project.
+- **Clearance warnings:** pieces that overlap each other or the stairs, or sit in a door's swing, are outlined in red, listed in the panel, and counted at the top of the plan. Rugs and wall cabinets don't count.
+- **Floors:** wood, tile, carpet or stone per room, with preset looks and a color picker. Wood, tile and stone patterns can be turned 90°.
+- **Wall color:** pick a paint color per room; it shows as a band along the room's inside walls.
+
 ## On a phone or tablet
 
 Everything works by touch:

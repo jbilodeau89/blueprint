@@ -94,3 +94,19 @@ export function selfIntersects(pts) {
   }
   return false;
 }
+
+/** Do two convex polygons overlap by more than `tol` (inches)? Separating-axis test. */
+export function convexOverlap(A, B, tol = 0.5) {
+  for (const P of [A, B]) {
+    for (let i = 0; i < P.length; i++) {
+      const p = P[i], q = P[(i + 1) % P.length];
+      const nx = -(q.y - p.y), ny = q.x - p.x;
+      const l = Math.hypot(nx, ny) || 1;
+      let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+      for (const r of A) { const t = (r.x * nx + r.y * ny) / l; a0 = Math.min(a0, t); a1 = Math.max(a1, t); }
+      for (const r of B) { const t = (r.x * nx + r.y * ny) / l; b0 = Math.min(b0, t); b1 = Math.max(b1, t); }
+      if (Math.min(a1, b1) - Math.max(a0, b0) <= tol) return false;
+    }
+  }
+  return true;
+}

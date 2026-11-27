@@ -72,6 +72,10 @@
       <button class="tool" data-tool="stair" title="Stairs (T)">
         <svg viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18"/><path d="M6 7h12M6 11h12M6 15h12M6 19h12"/></svg><span>Stairs</span>
       </button>
+ <div class="tool-sep"></div>
+      <button class="tool" id="libBtn" title="Furniture library (L)">
+        <svg viewBox="0 0 24 24"><path d="M5 11V8a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3"/><path d="M3 13a2 2 0 0 1 4 0v2h10v-2a2 2 0 0 1 4 0v4H3z"/><path d="M5 17v2M19 17v2"/></svg><span>Furniture</span>
+      </button>
       <div class="tool-sep"></div>
       <button class="tool" data-tool="tape" title="Tape measure (M)">
         <svg viewBox="0 0 24 24"><path d="M3 17 17 3l4 4L7 21z"/><path d="m7 13 2 2M10 10l2 2M13 7l2 2"/></svg><span>Measure</span>
@@ -81,6 +85,26 @@
     <main class="stage" id="stage">
       <canvas id="plan"></canvas>
       <div class="totals" id="totals" hidden></div>
+      <section class="library" id="library" hidden aria-label="Furniture library">
+        <div class="lib-head">
+          <strong>Furniture</strong>
+          <button class="icon-btn" id="libClose" aria-label="Close library"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </div>
+        <input class="lib-search" id="libSearch" type="search" placeholder="Search (sofa, bed, tub…)" autocomplete="off">
+        <div class="lib-cats" id="libCats"></div>
+        <div class="lib-grid" id="libGrid"></div>
+        <form class="lib-form" id="libForm" hidden>
+          <strong>New custom piece</strong>
+          <div class="field"><label for="cName">Name</label><input id="cName" type="text" placeholder="e.g. Grandma's trunk"></div>
+          <div class="field"><label for="cW">Width</label><input id="cW" type="text"></div>
+          <div class="field"><label for="cD">Depth</label><input id="cD" type="text"></div>
+          <div class="field"><label for="cH">Height</label><input id="cH" type="text"></div>
+          <div class="field"><label for="cColor">Color</label><input id="cColor" type="color" value="#c9b79c"></div>
+          <div class="btn-row"><button class="btn primary" type="submit">Save to library</button><button class="btn" type="button" id="cCancel">Cancel</button></div>
+        </form>
+        <div class="lib-foot"><button class="btn" id="libCustom" type="button">+ Make a custom piece</button>
+          <span class="note">Drag onto the plan, or click to add.</span></div>
+      </section>
       <div class="tip" id="tip"></div>
       <div class="draw-bar" id="drawBar" hidden></div>
       <input id="lenInput" class="len-input" type="text" autocomplete="off" spellcheck="false" hidden>
