@@ -134,6 +134,48 @@ kbd {
 #coords { font-variant-numeric: tabular-nums; min-width: 150px; text-align: right; }
 #snapState b { color: var(--text); font-weight: 600; }
 
+/* ---------- projects, floors, menus ---------- */
+.proj-btn {
+  display: flex; align-items: center; gap: 4px; max-width: 220px; height: 32px; padding: 0 8px; margin-left: -6px;
+  border: 0; border-radius: 6px; background: none; font-weight: 500;
+}
+.proj-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proj-btn:hover { background: var(--bg); }
+.export-btn { display: flex; align-items: center; gap: 6px; height: 32px; }
+.floorbar {
+  position: absolute; left: 12px; top: 12px; z-index: 4; display: flex; gap: 2px; padding: 3px; max-width: calc(100% - 24px); overflow-x: auto;
+  background: rgba(255,255,255,.94); border: 1px solid var(--border); border-radius: 9px; scrollbar-width: none;
+}
+.floorbar::-webkit-scrollbar { display: none; }
+.ftab { flex: none; height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: none; color: var(--muted); white-space: nowrap; }
+.ftab:hover { background: var(--bg); color: var(--text); }
+.ftab.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.ftab.add { width: 30px; padding: 0; font-size: 17px; }
+.totals { top: 56px; }
+.menu {
+  position: fixed; z-index: 50; min-width: 220px; padding: 6px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.14);
+}
+.menu[hidden] { display: none; }
+.menu button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: none; text-align: left; }
+.menu button:hover:not(:disabled) { background: var(--bg); }
+.menu button:disabled { opacity: .4; }
+.menu button.danger { color: var(--danger); }
+.menu small { display: block; color: var(--muted); font-size: 11px; margin-top: 1px; }
+.menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 0; }
+.dlg { width: min(560px, calc(100vw - 24px)); max-height: 80dvh; padding: 0; border: 0; border-radius: 14px; box-shadow: 0 20px 60px rgba(0,0,0,.25); }
+.dlg::backdrop { background: rgba(15,20,30,.35); }
+.dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 16px 8px; font-size: 15px; }
+.dlg-body { padding: 0 16px; max-height: 50dvh; overflow-y: auto; }
+.dlg-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 14px 16px 16px; border-top: 1px solid var(--border); margin-top: 10px; }
+.dlg-foot .note { flex-basis: 100%; margin: 0; }
+.proj-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.proj-row small { display: block; color: var(--muted); margin-top: 2px; }
+.proj-row.current strong { color: var(--accent); }
+.proj-acts { display: flex; gap: 6px; flex: none; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.btn:disabled { opacity: .45; cursor: default; }
+
 /* ---------- furniture library ---------- */
 .library {
   position: absolute; left: 0; top: 0; bottom: 0; z-index: 9; width: 290px; display: flex; flex-direction: column;
@@ -178,7 +220,7 @@ body.dragging-furniture, body.dragging-furniture * { cursor: copy !important; }
 .totals .warn { color: #b4123a; font-weight: 600; }
 
 /* ---------- touch helpers (all sizes) ---------- */
-.phone-only, .sheet-close, .sheet-grab { display: none; }
+.phone-only, .sheet-close, .sheet-grab, .phone-only-flex { display: none; }
 .empty-hint .phone { display: none; }
 .draw-bar {
   position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 6;
@@ -206,8 +248,9 @@ body { height: 100dvh; }
 /* ---------- phones & narrow tablets: tools along the bottom, properties in a slide-up sheet ---------- */
 @media (max-width: 900px) {
   .topbar { gap: 6px; padding: env(safe-area-inset-top) 8px 0; height: calc(48px + env(safe-area-inset-top)); }
-  .brand span, #zoomIn, #zoomOut { display: none; }
+  .brand, #zoomIn, #zoomOut, #zoomLabel { display: none; }
   .phone-only { display: grid; }
+  .phone-only-flex { display: flex; }
   .segmented button { padding: 6px 10px; }
   .workspace { flex-direction: column; }
   .toolbar {
@@ -220,7 +263,14 @@ body { height: 100dvh; }
   .tool-sep { flex: none; width: 1px; height: 34px; margin: 0 4px; }
   .stage { order: 1; }
   .statusbar { display: none; }
-  .totals { left: 8px; top: 8px; gap: 8px; padding: 4px 8px; font-size: 11px; }
+  .totals { left: 8px; top: 50px; gap: 8px; padding: 4px 8px; font-size: 11px; }
+  .floorbar { left: 8px; top: 8px; max-width: calc(100% - 16px); }
+  .ftab { height: 32px; }
+  .proj-btn { max-width: 120px; font-size: 13px; }
+  .export-btn span { display: none; }
+  .export-btn { padding: 0 8px; }
+  .topbar .segmented button { padding: 6px 8px; }
+  .menu button { padding: 12px; }
   .panel {
     position: fixed; left: 0; right: 0; bottom: calc(63px + env(safe-area-inset-bottom)); z-index: 20; width: auto; max-height: 45dvh;
     padding: 22px 16px 18px;

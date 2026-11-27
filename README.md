@@ -32,6 +32,15 @@ A free floor plan and room design app that runs entirely in your browser. No log
 - **Floors:** wood, tile, carpet or stone per room, with preset looks and a color picker. Wood, tile and stone patterns can be turned 90°.
 - **Wall color:** pick a paint color per room; it shows as a band along the room's inside walls.
 
+## Floors, tracing, saving and export (Phase 4)
+
+- **Floors:** tabs across the top of the plan. **+** adds a floor above or a basement below. Rename a floor, set its ceiling height, reorder or delete it in the floor settings (the panel when nothing is selected). The floor below shows faintly underneath so stairs and walls line up (can be turned off). Totals show this floor and the whole house.
+- **Trace over a drawing:** in the floor settings, upload a photo or PDF (choose the page for multi-page PDFs). **Set scale**: click two points a known distance apart on the image and type that distance. **Move image** slides it into place; opacity, rotation, show/hide and remove are there too. Each floor has its own image.
+- **Projects:** the project name at the top left opens the project menu: rename, your projects, new, duplicate. Everything saves automatically in this browser (IndexedDB). **Save a backup file** downloads the whole project (all floors and tracing images) as a `.blueprint.json` file; **Open a backup file** brings it back, on any device.
+- **Export:** PNG of the current floor, or a Letter-size PDF of this floor or every floor. PDFs print at a true architectural scale (½″, ⅜″, ¼″, 3/16″, ⅛″… = 1′, or 1:50 / 1:100 in metric) whenever the plan fits on the page, with a title block, the floor's square footage and a scale bar. Measurements and labels follow what's switched on under "Show on plan". No watermark.
+
+PDF reading and making use the bundled open-source libraries PDF.js and jsPDF (in `vendor/`, with their licenses). Nothing is uploaded anywhere.
+
 ## On a phone or tablet
 
 Everything works by touch:

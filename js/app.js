@@ -1,6 +1,8 @@
 import * as M from './model.js';
 import * as Q from './measure.js';
 import { CATALOG, CATALOG_BY_KEY, CATEGORIES, drawFurniture, isFlat, shade } from './furniture.js';
+import * as Store from './storage.js';
+import * as Files from './files.js';
 import { formatLen, formatLenInput, formatArea, parseLen, gridLevels } from './units.js';
 import { dist, sub, add, mul, norm, perp, dot, cross, lineIntersect, projectToSegment, pointInPolygon, labelPoint, polygonArea, selfIntersects, convexOverlap, deg, rad } from './geom.js';
 
@@ -9,18 +11,17 @@ const STORE_KEY = 'blueprint.autosave.v1';
 const PREFS_KEY = 'blueprint.prefs.v1';
 
 const prefs = Object.assign(
-  { units: 'imperial', snap: true, showInside: true, showOutside: false, showDims: true, showAreas: true },
+  { units: 'imperial', snap: true, showInside: true, showOutside: false, showDims: true, showAreas: true, showBelow: true },
   loadJSON(PREFS_KEY),
 );
-let doc = M.newDoc();
+// A project holds floors; `doc` is always the floor being edited (its walls, rooms, furniture…).
+// Every floor shares the project's settings through a hidden link, so they aren't saved twice.
+let project = null;
+let doc = null;
+let images = {};             // imageId -> data URL (tracing images; kept out of undo history)
+const imgCache = {};         // imageId -> loaded <img>
+let exporting = false;       // true while drawing a PNG/PDF instead of the screen
 const view = { cx: 180, cy: 120, scale: 2 }; // scale = screen px per inch
-{
-  const saved = loadJSON(STORE_KEY);
-  if (saved && saved.doc && saved.doc.vertices) {
-    doc = M.upgradeDoc(saved.doc);
-    if (saved.view) Object.assign(view, saved.view);
-  }
-}
 
 const ui = {
   tool: 'select',
@@ -49,14 +50,64 @@ function loadJSON(k) { try { return JSON.parse(localStorage.getItem(k)); } catch
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } }
 const savePrefs = () => saveJSON(PREFS_KEY, prefs);
 
-let saveTimer = null;
+let saveTimer = null, imagesDirty = false, storageOK = true;
 function persist() {
+  if (!project) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => saveJSON(STORE_KEY, { doc, view }), 250);
+  saveTimer = setTimeout(saveNow, 300);
+}
+async function saveNow() {
+  if (!project || !storageOK) return;
+  const rec = { id: project.id, name: project.name, updated: Date.now(), project: JSON.parse(JSON.stringify(project)), view: { ...view } };
+  try {
+    await Store.putProject(rec);
+    if (imagesDirty) { await Store.putProject({ id: 'img:' + project.id, images }); imagesDirty = false; }
+    saveJSON('blueprint.last', project.id);
+  } catch (err) {
+    console.error(err);
+    flash('Could not save in this browser (storage may be full or blocked). Export a backup file to keep your work.');
+  }
 }
 
+// ---------------------------------------------------------------- projects & floors
+const uidStr = p => p + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
+
+function newFloor(name) {
+  const f = M.newDoc();
+  delete f.settings; delete f.units;
+  return Object.assign(f, { id: uidStr('fl'), name, ceiling: 96, background: null });
+}
+function newProject(name = 'My house') {
+  const settings = M.newDoc().settings;
+  const first = newFloor('1st floor');
+  return { format: 'blueprint-project', version: 2, id: uidStr('p'), name, settings, floors: [first], activeFloor: first.id };
+}
+/** Give every floor its hidden link to the project settings and fill in anything missing. */
+function linkProject(pj) {
+  pj.settings = Object.assign(M.newDoc().settings, pj.settings || {});
+  pj.floors = pj.floors.map(fl => {
+    const f = M.upgradeDoc({ ...fl });
+    delete f.units;
+    Object.defineProperty(f, 'settings', { value: pj.settings, enumerable: false, writable: true, configurable: true });
+    f.ceiling ??= 96; f.background ??= null; f.name ??= 'Floor';
+    return f;
+  });
+  if (!pj.floors.some(f => f.id === pj.activeFloor)) pj.activeFloor = pj.floors[0].id;
+  return pj;
+}
+function setProject(pj) {
+  project = linkProject(pj);
+  doc = project.floors.find(f => f.id === project.activeFloor);
+}
+const floorIndex = () => project.floors.findIndex(f => f.id === doc.id);
+
 // ---------------------------------------------------------------- history
-const snapshot = () => JSON.stringify(doc);
+const snapshot = () => JSON.stringify(project);
+function restore(json) {
+  const pj = JSON.parse(json);
+  setProject(pj);
+  renderFloorTabs();
+}
 function commit(before) {
   if (before !== snapshot()) {
     undoStack.push(before);
@@ -76,14 +127,14 @@ function undo() {
   if (!undoStack.length) return;
   cancelDraw();
   redoStack.push(snapshot());
-  doc = M.upgradeDoc(JSON.parse(undoStack.pop()));
+  restore(undoStack.pop());
   afterChange();
 }
 function redo() {
   if (!redoStack.length) return;
   cancelDraw();
   undoStack.push(snapshot());
-  doc = M.upgradeDoc(JSON.parse(redoStack.pop()));
+  restore(redoStack.pop());
   afterChange();
 }
 function collection(type) {
@@ -97,7 +148,8 @@ function validateSelection() {
 // ---------------------------------------------------------------- canvas & view
 const stage = document.getElementById('stage');
 const canvas = document.getElementById('plan');
-const ctx = canvas.getContext('2d');
+const screenCtx = canvas.getContext('2d');
+let ctx = screenCtx;
 let W = 0, H = 0, DPR = 1;
 
 function resize() {
@@ -121,10 +173,10 @@ function zoomAt(factor, sx, sy) {
   updateChrome(); persist(); render();
 }
 
-function planBounds() {
-  const pts = [...Object.values(doc.vertices)];
-  for (const st of Object.values(doc.stairs)) pts.push(...M.stairGeom(st).corners);
-  for (const f of Object.values(doc.furniture)) pts.push(...M.furnGeom(f).corners);
+function planBounds(d = doc) {
+  const pts = [...Object.values(d.vertices)];
+  for (const st of Object.values(d.stairs)) pts.push(...M.stairGeom(st).corners);
+  for (const f of Object.values(d.furniture)) pts.push(...M.furnGeom(f).corners);
   if (!pts.length) return null;
   const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
   return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
@@ -153,17 +205,17 @@ function gridInfo() {
 
 // ---------------------------------------------------------------- wall geometry
 /** Wall outlines with clean mitred corners, plus each wall's two face segments (both ordered a→b). */
-function wallGeometry() {
+function wallGeometry(d = doc) {
   const ends = {};
-  for (const w of Object.values(doc.walls)) {
+  for (const w of Object.values(d.walls)) {
     (ends[w.a] ||= []).push({ w, other: w.b });
     (ends[w.b] ||= []).push({ w, other: w.a });
   }
   const corner = {};
   for (const [vid, list] of Object.entries(ends)) {
-    const v = doc.vertices[vid];
+    const v = d.vertices[vid];
     for (const e of list) {
-      e.d = norm(sub(doc.vertices[e.other], v));
+      e.d = norm(sub(d.vertices[e.other], v));
       e.ang = Math.atan2(e.d.y, e.d.x);
       e.h = e.w.thickness / 2;
     }
@@ -185,9 +237,9 @@ function wallGeometry() {
     }
   }
   const polys = {}, faces = {};
-  for (const w of Object.values(doc.walls)) {
+  for (const w of Object.values(d.walls)) {
     const ca = corner[`${w.id}:${w.a}`], cb = corner[`${w.id}:${w.b}`];
-    polys[w.id] = [ca.left, cb.right, doc.vertices[w.b], cb.left, ca.right, doc.vertices[w.a]];
+    polys[w.id] = [ca.left, cb.right, d.vertices[w.b], cb.left, ca.right, d.vertices[w.a]];
     faces[w.id] = { plus: [ca.left, cb.right], minus: [ca.right, cb.left] };
   }
   return { polys, faces };
@@ -386,12 +438,17 @@ const ACCENT_PILL = { bg: COLORS.accent, color: '#fff', font: '600 11px system-u
 
 function draw() {
   raf = 0;
+  if (!doc) return;
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  ctx.fillStyle = COLORS.bg;
+  ctx.fillStyle = exporting ? '#ffffff' : COLORS.bg;
   ctx.fillRect(0, 0, W, H);
-  drawGrid();
+  if (!exporting) {
+    drawGrid();
+    drawBackground();
+    drawFloorBelow();
+  }
 
-  const sel = ui.selection, hov = ui.hover;
+  const sel = exporting ? null : ui.selection, hov = exporting ? null : ui.hover;
   const isSel = (t, id) => sel && sel.type === t && sel.id === id;
   const isHov = (t, id) => hov && hov.type === t && hov.id === id;
   const G = wallGeometry();
@@ -410,9 +467,9 @@ function draw() {
   for (const st of Object.values(doc.stairs)) drawStair(st, isSel('stair', st.id), isHov('stair', st.id));
 
   // furniture
-  const clash = clearanceIssues();
+  const clash = exporting ? new Map() : clearanceIssues();
   for (const f of furnitureInDrawOrder()) drawFurnitureItem(f, { warn: clash.has(f.id), hover: isHov('furniture', f.id) });
-  if (ui.ghost) { ctx.save(); ctx.globalAlpha = 0.65; drawFurnitureItem(ui.ghost, {}); ctx.restore(); }
+  if (ui.ghost && !exporting) { ctx.save(); ctx.globalAlpha = 0.65; drawFurnitureItem(ui.ghost, {}); ctx.restore(); }
 
   // walls, with gaps cut where doors/windows sit
   const roomWalls = new Set();
@@ -431,7 +488,7 @@ function draw() {
   for (const w of Object.values(doc.walls)) {
     pathPoly(G.polys[w.id]);
     let c = roomWalls.has(w.id) ? COLORS.wall : COLORS.partition;
-    if (isSel('wall', w.id) || ui.hoverWall === w.id) c = COLORS.wallSel;
+    if (isSel('wall', w.id) || (!exporting && ui.hoverWall === w.id)) c = COLORS.wallSel;
     else if (isHov('wall', w.id)) c = COLORS.wallHover;
     ctx.fillStyle = c;
     ctx.fill();
@@ -444,6 +501,7 @@ function draw() {
   drawWallPaint();
   drawMeasurements(G, roomWalls);
   drawRoomLabels();
+  if (exporting) return;
 
   // corners
   if (['select', 'rect', 'poly', 'wall', 'split'].includes(ui.tool) || sel?.type === 'vertex') {
@@ -498,7 +556,7 @@ function draw() {
   drawTape();
   if (ui.loupe) drawLoupe(ui.loupe);
   updateDrawBar();
-  document.getElementById('emptyHint').hidden = Object.keys(doc.vertices).length > 0 || Object.keys(doc.stairs).length > 0 || Object.keys(doc.furniture).length > 0 || !!ui.draw || libraryOpen();
+  document.getElementById('emptyHint').hidden = Object.keys(doc.vertices).length > 0 || Object.keys(doc.stairs).length > 0 || Object.keys(doc.furniture).length > 0 || !!doc.background || !!ui.draw || libraryOpen();
 }
 
 /** Magnifier above the finger so you can see exactly where a point will land. */
@@ -1004,7 +1062,23 @@ function dot5(q, fill, stroke) {
   ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.stroke();
 }
 
+function drawCalibration() {
+  const c = ui.cal;
+  if (!c) return;
+  const a = toScreen(c.a), b = toScreen(c.b);
+  ctx.save();
+  ctx.strokeStyle = COLORS.guide; ctx.fillStyle = COLORS.guide; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); ctx.setLineDash([]);
+  for (const p of [a, b]) {
+    ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.lineWidth = 2; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(p.x - 9, p.y); ctx.lineTo(p.x + 9, p.y); ctx.moveTo(p.x, p.y - 9); ctx.lineTo(p.x, p.y + 9); ctx.lineWidth = 1; ctx.stroke();
+  }
+  ctx.restore();
+  if (!c.live) pill('Type the real distance', (a.x + b.x) / 2, (a.y + b.y) / 2 - 16, 0, { bg: COLORS.guide, color: '#fff', font: '600 11px system-ui, sans-serif' });
+}
+
 function drawTape() {
+  drawCalibration();
   const t = ui.tape;
   if (!t) return;
   const a = toScreen(t.a), b = toScreen(t.b);
@@ -1037,6 +1111,8 @@ const HINTS = {
   window: 'Click a wall to add a window. Drag it along the wall to position it. Esc when done.',
   opening: 'Click a wall to add an opening (a doorway with no door). Esc when done.',
   stair: 'Drag in the direction you walk up to draw a staircase, or click to drop a standard one.',
+  calibrate: 'Set scale: click a point on the tracing image, then a second point a known distance away. Then type the real distance.',
+  bgmove: 'Drag to slide the tracing image into place. Press Esc or “Done moving” when it lines up.',
   tape: 'Click two points to measure between them. It snaps to corners, wall faces, doors, windows and stairs. Esc clears.',
 };
 const TOUCH_HINTS = {
@@ -1053,13 +1129,15 @@ const TOUCH_HINTS = {
   tape: 'Drag from one point to another, or tap two points.',
 };
 const insideMode = () => doc.settings.drawBy === 'inside';
-const DRAW_TOOLS = ['rect', 'poly', 'wall', 'split', 'door', 'window', 'opening', 'stair', 'tape'];
+const DRAW_TOOLS = ['rect', 'poly', 'wall', 'split', 'door', 'window', 'opening', 'stair', 'tape', 'calibrate'];
 
 function setTool(t) {
   cancelDraw();
   ui.tool = t;
   ui.splitAt = null; ui.place = null; ui.snap = null;
   if (t !== 'tape') ui.tape = null;
+  if (t !== 'calibrate') ui.cal = null;
+  if (!ui.selection && doc && panel) buildPanel();
   document.querySelectorAll('.tool[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
   updateCursor();
   updateChrome();
@@ -1079,6 +1157,7 @@ function updateCursor() {
   let c = 'default';
   if (ui.pan || (ui.space && !ui.drag)) c = ui.pan ? 'grabbing' : 'grab';
   else if (ui.tool === 'pan') c = 'grab';
+  else if (ui.tool === 'bgmove') c = 'move';
   else if (DRAW_TOOLS.includes(ui.tool)) c = 'crosshair';
   else if (ui.hover?.handle === 'rotate') c = 'grab';
   else if (ui.hover?.handle) c = 'ew-resize';
@@ -1095,7 +1174,7 @@ function finishPoly(points) {
   if (doc.settings.drawBy === 'inside') pts = Q.offsetPolygon(pts, () => doc.settings.wallThickness / 2);
   const before = snapshot();
   const ids = pts.map(p => M.resolvePoint(doc, p));
-  if (new Set(ids).size !== ids.length) { doc = M.upgradeDoc(JSON.parse(before)); cancelDraw(); render(); return; }
+  if (new Set(ids).size !== ids.length) { restore(before); cancelDraw(); render(); return; }
   const rid = M.addRoom(doc, ids);
   cancelDraw();
   ui.selection = { type: 'room', id: rid };
@@ -1149,13 +1228,24 @@ function placementAt(raw, type, width) {
 // Touch: one finger aims (with a magnifier) and lifting the finger acts; two fingers pan and zoom.
 const touches = new Map();
 let pinch = null;
-const AIM_TOOLS = ['poly', 'wall', 'split', 'door', 'window', 'opening'];
+const AIM_TOOLS = ['poly', 'wall', 'split', 'door', 'window', 'opening', 'calibrate'];
 
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 /** What a click (mouse) or a lifted finger (touch) does with the current tool. */
 function toolClick(raw, sx, sy) {
   const tool = ui.tool;
+  if (tool === 'calibrate') {
+    if (!doc.background) { flash('Upload a tracing image first.'); return; }
+    const p = { ...raw };
+    if (!ui.cal || !ui.cal.live) { ui.cal = { a: p, b: p, live: true }; hideLenInput(); }
+    else if (dist(toScreen(ui.cal.a), toScreen(p)) > T(6)) {
+      ui.cal.b = p; ui.cal.live = false;
+      showLenInput('', 'calibrate');
+    }
+    render();
+    return;
+  }
   if (tool === 'split') {
     if (ui.splitAt) {
       const before = snapshot();
@@ -1216,7 +1306,7 @@ canvas.addEventListener('pointerdown', e => {
     touches.set(e.pointerId, { x: sx, y: sy });
     if (touches.size === 2) {
       // second finger: abandon whatever one finger was doing and pinch instead
-      if (ui.drag) { if (ui.drag.moved) doc = M.upgradeDoc(JSON.parse(ui.drag.before)); ui.drag = null; }
+      if (ui.drag) { if (ui.drag.moved) restore(ui.drag.before); ui.drag = null; }
       if (ui.draw?.kind === 'stair' || (ui.draw?.kind === 'rect' && ui.draw.downAt)) cancelDraw();
       ui.aim = null; ui.pan = null; ui.loupe = null;
       const [p, q] = [...touches.values()];
@@ -1239,6 +1329,11 @@ canvas.addEventListener('pointerdown', e => {
   const tool = ui.tool;
 
   if (tool === 'pan') { ui.pan = { sx, sy, cx: view.cx, cy: view.cy }; return; }
+  if (tool === 'bgmove') {
+    const bg = doc.background;
+    if (bg) ui.drag = { hit: { type: 'background' }, start: raw, sx, sy, moved: false, before: snapshot(), orig: { x: bg.x, y: bg.y } };
+    return;
+  }
 
   if (tool === 'select') {
     const hit = hitTest(sx, sy);
@@ -1362,6 +1457,11 @@ function hoverUpdate(sx, sy, raw) {
     updateCursor();
     return;
   }
+  if (tool === 'calibrate') {
+    if (ui.cal?.live) { ui.cal.b = angleLock() ? snapPoint(raw, { from: ui.cal.a }) : { ...raw }; }
+    render();
+    return;
+  }
   if (tool === 'split') {
     const w = M.wallNear(doc, raw, Math.max(T(12) / view.scale, 1));
     if (w) {
@@ -1414,6 +1514,12 @@ function dragMove(raw, sx, sy) {
   const snapLen = v => (snapping ? Math.round(v / step) * step : v);
   const { hit } = d;
 
+  if (hit.type === 'background') {
+    const bg = doc.background;
+    if (bg) { bg.x = d.orig.x + raw.x - d.start.x; bg.y = d.orig.y + raw.y - d.start.y; }
+    render();
+    return;
+  }
   if (hit.type === 'vertex') {
     const s = snapPoint(add(raw, d.offset), { exclude: new Set([hit.id]) });
     ui.snap = s;
@@ -1631,12 +1737,13 @@ const lenInput = document.getElementById('lenInput');
 
 function drawingAcceptsLength() {
   const d = ui.draw;
+  if (ui.tool === 'calibrate' && ui.cal && !ui.cal.live) return true;
   return d && ((d.kind === 'poly' && d.points.length) || (d.kind === 'wall' && d.start) || (d.kind === 'rect' && d.start));
 }
-function showLenInput(initial) {
+function showLenInput(initial, kind = ui.draw?.kind) {
   lenInput.hidden = false;
   lenInput.value = initial;
-  lenInput.placeholder = ui.draw.kind === 'rect' ? (prefs.units === 'metric' ? '4 x 3.5' : "12' x 10'") : (prefs.units === 'metric' ? '3.5  or  3.5@45' : "10' 6\"  or  10'@45");
+  lenInput.placeholder = kind === 'calibrate' ? (prefs.units === 'metric' ? 'Real distance, e.g. 3.6 m' : 'Real distance, e.g. 12\' 6"') : kind === 'rect' ? (prefs.units === 'metric' ? '4 x 3.5' : "12' x 10'") : (prefs.units === 'metric' ? '3.5  or  3.5@45' : "10' 6\"  or  10'@45");
   lenInput.classList.remove('bad');
   positionLenInput();
   lenInput.focus();
@@ -1655,6 +1762,13 @@ lenInput.addEventListener('keydown', e => {
   if (e.key === 'Escape') { hideLenInput(); return; }
   if (e.key !== 'Enter') return;
   e.preventDefault();
+  if (ui.tool === 'calibrate' && ui.cal && !ui.cal.live) {
+    const v = parseLen(lenInput.value, prefs.units);
+    if (!v || v <= 0) { badInput(lenInput); return; }
+    hideLenInput();
+    applyCalibration(v);
+    return;
+  }
   const d = ui.draw;
   if (!d) { hideLenInput(); return; }
   const text = lenInput.value.trim();
@@ -1790,12 +1904,13 @@ function onTap(el, fn) {
   el.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') down = { x: e.clientX, y: e.clientY, id: e.pointerId }; });
   el.addEventListener('pointerup', e => {
     if (!down || e.pointerId !== down.id) return;
+    if (el.disabled) { down = null; return; }
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
     down = null;
     if (moved < 10) { handledAt = Date.now(); fn(e); }
   });
   el.addEventListener('pointercancel', () => (down = null));
-  el.addEventListener('click', e => { if (Date.now() - handledAt < 800) return; fn(e); });
+  el.addEventListener('click', e => { if (el.disabled || Date.now() - handledAt < 800) return; fn(e); });
 }
 
 const undoBtn = document.getElementById('undoBtn'), redoBtn = document.getElementById('redoBtn');
@@ -1822,14 +1937,15 @@ function updateChrome() {
   tot.hidden = !Object.keys(doc.rooms).length;
   const issues = clearanceIssues().size;
   tot.hidden = !Object.keys(doc.rooms).length && !issues;
-  tot.innerHTML = `<span>This floor <b>${formatArea(total, prefs.units)}</b></span><span>Whole house <b>${formatArea(total, prefs.units)}</b></span>` +
+  tot.hidden = false;
+  tot.innerHTML = `<span>${esc(doc.name)} <b>${formatArea(total, prefs.units)}</b></span><span>Whole house <b>${formatArea(houseArea(), prefs.units)}</b></span>` +
     (issues ? `<span class="warn">⚠ ${issues} piece${issues === 1 ? '' : 's'} in the way</span>` : '');
 }
 let flashTimer = null;
-function flash(msg) {
-  if (phoneLayout.matches) showTip(msg, true);
+function flash(msg, ok = false) {
+  if (phoneLayout.matches) showTip(msg, !ok);
   const el = document.getElementById('hint');
-  el.textContent = msg; el.classList.add('flash');
+  el.textContent = msg; el.classList.toggle('flash', !ok);
   clearTimeout(flashTimer);
   flashTimer = setTimeout(() => { flashTimer = null; el.classList.remove('flash'); updateChrome(); }, 3500);
 }
@@ -1989,7 +2105,7 @@ onTap(drawBar, e => {
   if (!b || b.disabled) return;
   const d = ui.draw;
   switch (b.dataset.act) {
-    case 'type': if (d) showLenInput(''); break;
+    case 'type': if (d) showLenInput(''); else if (ui.cal && !ui.cal.live) showLenInput('', 'calibrate'); break;
     case 'back': if (d?.kind === 'poly') { d.points.pop(); if (!d.points.length) cancelDraw(); } break;
     case 'clear': ui.tape = null; break;
     case 'angle': ui.angleLock = !ui.angleLock; break;
@@ -2017,12 +2133,24 @@ const toggle = (id, label, on) => `<label class="toggle">${label} <input id="${i
 function panelPlan() {
   const rooms = Object.values(doc.rooms).length, walls = Object.values(doc.walls).length;
   const total = Q.totalArea(doc);
+  const fi = floorIndex(), nf = project.floors.length;
   panel.innerHTML = `
-    <h2>Plan</h2>
+    <h2>${esc(doc.name)}</h2>
     <p class="sub">${rooms} room${rooms === 1 ? '' : 's'} · ${walls} wall${walls === 1 ? '' : 's'}. Select something to edit it.</p>
     <div class="field"><label>This floor</label><span class="readout">${formatArea(total, prefs.units)}</span></div>
-    <div class="field"><label>Whole house</label><span class="readout">${formatArea(total, prefs.units)}</span></div>
-    <p class="note">Floor area is measured inside the walls. More floors arrive in a later phase.</p>
+    <div class="field"><label>Whole house</label><span class="readout">${formatArea(houseArea(), prefs.units)}</span></div>
+    <p class="note">Floor area is measured inside the walls.</p>
+    <div class="btn-row phone-only-flex"><button class="btn" id="pFit">Fit plan to screen</button></div>
+    <h3>Floor</h3>
+    <div class="field"><label for="flName">Name</label><input id="flName" type="text" value="${esc(doc.name)}"></div>
+    <div class="field"><label for="flCeil">Ceiling height</label><input id="flCeil" type="text" value="${esc(LI(doc.ceiling))}"></div>
+    <div class="btn-row">
+      <button class="btn" id="flDown" ${fi === 0 ? 'disabled' : ''} title="Move this floor lower in the list">Move down</button>
+      <button class="btn" id="flUp" ${fi === nf - 1 ? 'disabled' : ''} title="Move this floor higher in the list">Move up</button>
+      <button class="btn danger" id="flDel" ${nf < 2 ? 'disabled' : ''}>Delete floor</button>
+    </div>
+    ${fi > 0 ? toggle('pBelow', `Show ${esc(project.floors[fi - 1].name)} faintly underneath`, prefs.showBelow) : ''}
+    ${panelBackground()}
     <h3>Show on plan</h3>
     ${toggle('pIn', 'Inside wall lengths', prefs.showInside)}
     ${toggle('pOut', 'Outside wall lengths', prefs.showOutside)}
@@ -2057,7 +2185,18 @@ function panelPlan() {
       <li>Fit plan to screen <kbd>F</kbd></li>
     </ul>
     <p class="note keys-h">While drawing, just start typing a length (like <b>12'6"</b> or <b>3.8m</b>) and press Enter.</p>`;
-  const pref = (id, key) => (panel.querySelector('#' + id).onchange = e => { prefs[key] = e.target.checked; savePrefs(); updateChrome(); render(); });
+  const pref = (id, key) => { const el = panel.querySelector('#' + id); if (el) el.onchange = e => { prefs[key] = e.target.checked; savePrefs(); updateChrome(); render(); }; };
+  pref('pBelow', 'showBelow');
+  onTap(panel.querySelector('#pFit'), () => { fitView(); closeSheet(); });
+  const flName = panel.querySelector('#flName');
+  const applyFl = () => { const v = flName.value.trim(); if (v && v !== doc.name) { edit(() => (doc.name = v)); renderFloorTabs(); } };
+  flName.addEventListener('keydown', e => { if (e.key === 'Enter') { applyFl(); flName.blur(); } });
+  flName.addEventListener('change', applyFl);
+  bindLen(panel.querySelector('#flCeil'), v => edit(() => (doc.ceiling = v)));
+  onTap(panel.querySelector('#flDown'), () => moveFloor(-1));
+  onTap(panel.querySelector('#flUp'), () => moveFloor(1));
+  onTap(panel.querySelector('#flDel'), deleteFloor);
+  bindBackgroundPanel();
   pref('pIn', 'showInside'); pref('pOut', 'showOutside'); pref('pDims', 'showDims'); pref('pArea', 'showAreas'); pref('pSnap', 'snap');
   const drawBy = panel.querySelector('#pDrawBy');
   drawBy.value = doc.settings.drawBy;
@@ -2504,9 +2643,556 @@ function panelStair(st) {
   panel.querySelector('#sDel').onclick = deleteSelection;
 }
 
+// ---------------------------------------------------------------- floors
+const houseArea = () => project.floors.reduce((s, f) => s + Q.totalArea(f), 0);
+const ORD = ['1st', '2nd', '3rd', '4th', '5th', '6th'];
+
+function switchFloor(id) {
+  if (!project.floors.some(f => f.id === id) || id === doc.id) return;
+  cancelDraw();
+  ui.selection = null; ui.hover = null; ui.tape = null;
+  project.activeFloor = id;
+  doc = project.floors.find(f => f.id === id);
+  renderFloorTabs();
+  afterChange();
+}
+
+function addFloor(where) {
+  const b = snapshot();
+  const fl = project.floors;
+  let name;
+  if (where === 'below') name = fl.some(f => /basement/i.test(f.name)) ? 'Lower level' : 'Basement';
+  else {
+    const above = fl.filter(f => !/basement|lower|cellar/i.test(f.name)).length;
+    name = fl.some(f => /attic/i.test(f.name)) ? `${ORD[above] || above + 1 + 'th'} floor` : (above >= 2 ? 'Attic' : `${ORD[above] || above + 1 + 'th'} floor`);
+  }
+  const f = newFloor(name);
+  Object.defineProperty(f, 'settings', { value: project.settings, enumerable: false, writable: true, configurable: true });
+  if (where === 'below') fl.unshift(f); else fl.push(f);
+  project.activeFloor = f.id;
+  doc = f;
+  ui.selection = null;
+  commit(b);
+  renderFloorTabs();
+  if (phoneLayout.matches) openSheet();
+  flash(`Added “${name}”. You can rename it in the floor settings.`, true);
+}
+
+function deleteFloor() {
+  if (project.floors.length < 2) { flash('A plan needs at least one floor.'); return; }
+  const empty = !Object.keys(doc.walls).length && !Object.keys(doc.furniture).length && !Object.keys(doc.stairs).length;
+  if (!empty && !confirm(`Delete “${doc.name}” and everything on it? (You can undo this.)`)) return;
+  const b = snapshot();
+  const i = floorIndex();
+  project.floors.splice(i, 1);
+  doc = project.floors[Math.max(0, i - 1)];
+  project.activeFloor = doc.id;
+  ui.selection = null;
+  commit(b);
+  renderFloorTabs();
+}
+
+function moveFloor(dir) {
+  const i = floorIndex(), j = i + dir;
+  if (j < 0 || j >= project.floors.length) return;
+  const b = snapshot();
+  const fl = project.floors;
+  [fl[i], fl[j]] = [fl[j], fl[i]];
+  commit(b);
+  renderFloorTabs();
+}
+
+const floorTabs = document.getElementById('floorTabs');
+function renderFloorTabs() {
+  if (!project) return;
+  // highest floor on the left reads like a building section… but people expect basement first. Keep bottom → top.
+  floorTabs.innerHTML = project.floors.map(f => `<button class="ftab ${f.id === doc.id ? 'on' : ''}" data-id="${f.id}" title="${esc(f.name)}">${esc(f.name)}</button>`).join('') +
+    `<button class="ftab add" id="addFloorBtn" title="Add a floor" aria-label="Add a floor">+</button>`;
+  floorTabs.querySelectorAll('.ftab[data-id]').forEach(b => onTap(b, () => {
+    if (b.dataset.id === doc.id) { ui.selection = null; buildPanel(); openSheet(); render(); }
+    else switchFloor(b.dataset.id);
+  }));
+  onTap(document.getElementById('addFloorBtn'), e => openMenu(e.currentTarget || document.getElementById('addFloorBtn'), [
+    { label: 'Add a floor above', act: () => addFloor('above') },
+    { label: 'Add a basement below', act: () => addFloor('below') },
+  ]));
+}
+
+/** Show the floor below faintly, to line up stairs and walls. */
+function drawFloorBelow() {
+  if (!prefs.showBelow) return;
+  const i = floorIndex();
+  if (i <= 0) return;
+  const below = project.floors[i - 1];
+  if (!Object.keys(below.walls).length) return;
+  const G = wallGeometry(below);
+  ctx.save();
+  ctx.fillStyle = 'rgba(100,116,139,0.22)';
+  for (const w of Object.values(below.walls)) { pathPoly(G.polys[w.id]); ctx.fill(); }
+  ctx.strokeStyle = 'rgba(100,116,139,0.35)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+  for (const st of Object.values(below.stairs)) { pathPoly(M.stairGeom(st).corners); ctx.stroke(); }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- tracing image (background)
+function bgImage(bg) {
+  if (!bg || !images[bg.imageId]) return null;
+  let img = imgCache[bg.imageId];
+  if (!img) {
+    img = imgCache[bg.imageId] = new Image();
+    img.onload = () => render();
+    img.src = images[bg.imageId];
+  }
+  return img.complete && img.naturalWidth ? img : null;
+}
+function drawBackground() {
+  const bg = doc.background;
+  if (!bg || !bg.visible) return;
+  const img = bgImage(bg);
+  if (!img) return;
+  const o = toScreen(bg);
+  ctx.save();
+  ctx.globalAlpha = bg.opacity;
+  ctx.translate(o.x, o.y);
+  ctx.rotate(bg.angle || 0);
+  ctx.scale(view.scale * bg.scale, view.scale * bg.scale);
+  ctx.drawImage(img, 0, 0);
+  ctx.restore();
+}
+
+let pdfSession = null; // the last PDF opened, so another page can be picked without re-uploading
+const bgFile = document.getElementById('bgFile');
+bgFile.addEventListener('change', async () => {
+  const file = bgFile.files[0];
+  bgFile.value = '';
+  if (!file) return;
+  try {
+    flash('Reading the file…', true);
+    let out;
+    if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+      const pdf = await Files.openPdf(file);
+      pdfSession = { pdf, name: file.name, floorId: doc.id };
+      out = await pdf.render(1);
+      out.page = 1; out.pages = pdf.pages;
+    } else {
+      pdfSession = null;
+      out = await Files.readImageFile(file);
+    }
+    setBackgroundImage(out, file.name);
+  } catch (err) {
+    console.error(err);
+    flash('Sorry, that file could not be opened. Try a JPG, PNG or PDF.');
+  }
+});
+
+function setBackgroundImage(out, name) {
+  const id = uidStr('img');
+  images[id] = out.src;
+  imagesDirty = true;
+  const b = snapshot();
+  const old = doc.background;
+  // first time: fit the image to most of the screen; replacing a page keeps the old position and scale
+  const sc = old && old.width ? old.scale * (old.width / out.width) : (W * 0.8 / view.scale) / out.width;
+  const pos = old ? { x: old.x, y: old.y } : toWorld(W / 2 - (out.width * sc * view.scale) / 2, H / 2 - (out.height * sc * view.scale) / 2);
+  doc.background = {
+    imageId: id, name, width: out.width, height: out.height, page: out.page || null, pages: out.pages || null,
+    x: pos.x, y: pos.y, scale: sc, angle: old?.angle || 0, opacity: old?.opacity ?? 0.5, visible: true,
+  };
+  pruneImages();
+  commit(b);
+  flash(old ? 'Image replaced.' : 'Image added. Next, use “Set scale” so its measurements match real life.', true);
+}
+
+/** Forget images no floor uses any more (they're only kept while undo might need them in this session). */
+function pruneImages() {
+  const used = new Set(project.floors.map(f => f.background?.imageId).filter(Boolean));
+  for (const s of [...undoStack, ...redoStack]) for (const m of s.matchAll(/"imageId":"([^"]+)"/g)) used.add(m[1]);
+  for (const id of Object.keys(images)) if (!used.has(id)) { delete images[id]; delete imgCache[id]; imagesDirty = true; }
+}
+
+function panelBackground() {
+  const bg = doc.background;
+  if (!bg) {
+    return `<h3>Trace over a drawing</h3>
+      <p class="note">Upload a photo or PDF of an existing floor plan, set its scale, then draw on top of it.</p>
+      <div class="btn-row"><button class="btn" id="bgUpload">Upload photo or PDF…</button></div>`;
+  }
+  const pageSel = bg.pages > 1 && pdfSession && pdfSession.floorId === doc.id
+    ? `<div class="field"><label for="bgPage">PDF page</label><select id="bgPage">${Array.from({ length: bg.pages }, (_, i) => `<option value="${i + 1}" ${bg.page === i + 1 ? 'selected' : ''}>Page ${i + 1} of ${bg.pages}</option>`).join('')}</select></div>`
+    : (bg.pages > 1 ? `<p class="note">Page ${bg.page} of ${bg.pages}. Upload the PDF again to pick another page.</p>` : '');
+  return `<h3>Tracing image</h3>
+    <p class="note" style="margin:0 0 8px">${esc(bg.name || 'Image')}</p>
+    ${pageSel}
+    ${toggle('bgShow', 'Show image', bg.visible)}
+    <div class="field"><label for="bgOp">Opacity</label><input id="bgOp" type="range" min="0.1" max="1" step="0.05" value="${bg.opacity}"></div>
+    <div class="field"><label for="bgRot">Rotation</label><input id="bgRot" type="text" value="${Math.round(deg(bg.angle || 0) * 10) / 10}°"></div>
+    <div class="btn-row">
+      <button class="btn ${ui.tool === 'calibrate' ? 'primary' : ''}" id="bgScale">Set scale</button>
+      <button class="btn ${ui.tool === 'bgmove' ? 'primary' : ''}" id="bgMove">${ui.tool === 'bgmove' ? 'Done moving' : 'Move image'}</button>
+    </div>
+    <div class="btn-row"><button class="btn" id="bgUpload">Replace…</button><button class="btn danger" id="bgRemove">Remove image</button></div>
+    <p class="note">Set scale: click two points on the image a known distance apart (like both ends of a wall with a written dimension), then type that distance.</p>`;
+}
+function bindBackgroundPanel() {
+  const up = panel.querySelector('#bgUpload');
+  if (up) onTap(up, () => bgFile.click());
+  const bg = doc.background;
+  if (!bg) return;
+  panel.querySelector('#bgShow').onchange = e => edit(() => (bg.visible = e.target.checked));
+  const op = panel.querySelector('#bgOp');
+  op.oninput = () => { bg.opacity = +op.value; render(); };
+  op.onchange = () => { persist(); };
+  bindNum(panel.querySelector('#bgRot'), a => edit(() => {
+    // turn around the image's middle
+    const c = bgCenter(bg);
+    bg.angle = rad(a);
+    const c2 = bgCenter(bg);
+    bg.x += c.x - c2.x; bg.y += c.y - c2.y;
+  }));
+  onTap(panel.querySelector('#bgScale'), () => setTool(ui.tool === 'calibrate' ? 'select' : 'calibrate'));
+  onTap(panel.querySelector('#bgMove'), () => setTool(ui.tool === 'bgmove' ? 'select' : 'bgmove'));
+  onTap(panel.querySelector('#bgRemove'), () => edit(() => { doc.background = null; }));
+  const page = panel.querySelector('#bgPage');
+  if (page) page.onchange = async () => {
+    const out = await pdfSession.pdf.render(+page.value);
+    out.page = +page.value; out.pages = pdfSession.pdf.pages;
+    setBackgroundImage(out, pdfSession.name);
+  };
+}
+function bgCenter(bg) {
+  const u = { x: Math.cos(bg.angle || 0), y: Math.sin(bg.angle || 0) }, v = perp(u);
+  const k = bg.scale;
+  return add(bg, add(mul(u, bg.width * k / 2), mul(v, bg.height * k / 2)));
+}
+
+/** After two points are marked and the real distance typed, rescale the image around the first point. */
+function applyCalibration(realLen) {
+  const bg = doc.background, cal = ui.cal;
+  if (!bg || !cal) return;
+  const d0 = dist(cal.a, cal.b);
+  if (d0 < 0.01) return;
+  const k = realLen / d0;
+  edit(() => {
+    bg.scale *= k;
+    bg.x = cal.a.x - k * (cal.a.x - bg.x);
+    bg.y = cal.a.y - k * (cal.a.y - bg.y);
+  });
+  ui.cal = null;
+  setTool('select');
+  flash('Scale set. Lengths you draw over the image now match real life.', true);
+}
+
+// ---------------------------------------------------------------- menus
+const menuEl = document.getElementById('menu');
+function openMenu(anchor, items) {
+  menuEl.innerHTML = items.map((it, i) => it.sep ? '<hr>' : `<button data-i="${i}" class="${it.danger ? 'danger' : ''}" ${it.disabled ? 'disabled' : ''}>${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
+  menuEl.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const mw = menuEl.offsetWidth;
+  menuEl.style.left = Math.max(8, Math.min(innerWidth - mw - 8, r.left)) + 'px';
+  menuEl.style.top = (r.bottom + 6) + 'px';
+  menuEl.querySelectorAll('button[data-i]').forEach(b => onTap(b, () => { closeMenu(); items[+b.dataset.i].act(); }));
+}
+function closeMenu() { menuEl.hidden = true; }
+document.addEventListener('pointerdown', e => {
+  if (!menuEl.hidden && !menuEl.contains(e.target) && !e.target.closest('#projBtn, #exportBtn, #addFloorBtn')) closeMenu();
+}, true);
+
+// ---------------------------------------------------------------- projects
+const projBtn = document.getElementById('projBtn');
+function updateProjectName() { projBtn.querySelector('span').textContent = project.name; document.title = `${project.name} · Blueprint`; }
+
+onTap(projBtn, () => openMenu(projBtn, [
+  { label: 'Rename project…', act: renameProject },
+  { label: 'Your projects…', act: showProjects },
+  { label: 'New project', act: () => createProject() },
+  { label: 'Duplicate this project', act: duplicateProject },
+  { sep: true },
+  { label: 'Save a backup file', hint: 'Download this project to keep or move', act: exportProjectFile },
+  { label: 'Open a backup file…', act: () => document.getElementById('importFile').click() },
+]));
+
+function renameProject() {
+  const n = prompt('Project name', project.name);
+  if (n && n.trim()) { project.name = n.trim(); updateProjectName(); persist(); }
+}
+
+async function openProjectRecord(rec, imgRec) {
+  undoStack.length = 0; redoStack.length = 0;
+  setProject(rec.project);
+  images = (imgRec && imgRec.images) || {};
+  for (const k of Object.keys(imgCache)) delete imgCache[k];
+  imagesDirty = false;
+  pdfSession = null;
+  ui.selection = null; ui.tape = null; cancelDraw();
+  updateProjectName();
+  renderFloorTabs();
+  if (rec.view) Object.assign(view, rec.view); else fitView();
+  afterChange();
+}
+async function openProject(id) {
+  await saveNow();
+  const rec = await Store.getProject(id);
+  if (!rec) return;
+  const imgRec = await Store.getProject('img:' + id);
+  await openProjectRecord(rec, imgRec);
+}
+async function createProject(pj = newProject('Untitled plan'), imgs = {}) {
+  await saveNow();
+  undoStack.length = 0; redoStack.length = 0;
+  setProject(pj);
+  images = imgs; imagesDirty = true;
+  for (const k of Object.keys(imgCache)) delete imgCache[k];
+  ui.selection = null; cancelDraw();
+  updateProjectName(); renderFloorTabs();
+  fitView();
+  afterChange();
+  await saveNow();
+}
+function duplicateProject() {
+  const copy = JSON.parse(JSON.stringify(project));
+  copy.id = uidStr('p'); copy.name = project.name + ' (copy)';
+  createProject(copy, { ...images });
+}
+
+const projDialog = document.getElementById('projDialog');
+async function showProjects() {
+  await saveNow();
+  const list = await Store.listProjects().catch(() => []);
+  const fmt = t => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const body = projDialog.querySelector('.dlg-body');
+  body.innerHTML = list.filter(p => !String(p.id).startsWith('img:')).map(p => `
+    <div class="proj-row ${p.id === project.id ? 'current' : ''}" data-id="${p.id}">
+      <div><strong>${esc(p.name)}</strong><small>${p.id === project.id ? 'Open now · ' : ''}Saved ${fmt(p.updated)}</small></div>
+      <div class="proj-acts">
+        ${p.id === project.id ? '' : '<button class="btn" data-act="open">Open</button>'}
+        <button class="btn danger" data-act="delete" title="Delete">Delete</button>
+      </div>
+    </div>`).join('') || '<p class="note">No saved projects yet.</p>';
+  body.querySelectorAll('.proj-row').forEach(row => {
+    const id = row.dataset.id;
+    row.querySelectorAll('button').forEach(b => onTap(b, async () => {
+      if (b.dataset.act === 'open') { projDialog.close(); await openProject(id); }
+      if (b.dataset.act === 'delete') {
+        const name = row.querySelector('strong').textContent;
+        if (!confirm(`Delete “${name}” for good? This can't be undone. (Save a backup file first if you might want it.)`)) return;
+        await Store.deleteProject(id); await Store.deleteProject('img:' + id);
+        if (id === project.id) {
+          const rest = (await Store.listProjects()).filter(p => !String(p.id).startsWith('img:'));
+          if (rest.length) await openProject(rest[0].id); else await createProject(newProject('My house'));
+        }
+        showProjects();
+      }
+    }));
+  });
+  if (!projDialog.open) projDialog.showModal();
+}
+onTap(document.getElementById('projNew'), async () => { projDialog.close(); await createProject(); });
+onTap(document.getElementById('projClose'), () => projDialog.close());
+onTap(document.getElementById('projImport'), () => document.getElementById('importFile').click());
+
+function exportProjectFile() {
+  const data = { format: 'blueprint-project', version: 2, exported: new Date().toISOString(), project: JSON.parse(JSON.stringify(project)), images: {} };
+  for (const f of project.floors) if (f.background && images[f.background.imageId]) data.images[f.background.imageId] = images[f.background.imageId];
+  Files.download(`${Files.safeName(project.name)}.blueprint.json`, new Blob([JSON.stringify(data)], { type: 'application/json' }));
+}
+document.getElementById('importFile').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    let pj;
+    if (data.format === 'blueprint-project' && data.project?.floors) pj = data.project;
+    else if (data.doc?.vertices || data.vertices) { // an early single-floor save
+      const d = data.doc || data;
+      pj = newProject(file.name.replace(/\.blueprint\.json$|\.json$/i, ''));
+      Object.assign(pj.floors[0], { vertices: d.vertices, walls: d.walls, rooms: d.rooms, openings: d.openings || {}, stairs: d.stairs || {}, furniture: d.furniture || {}, nextId: d.nextId });
+      if (d.settings) pj.settings = d.settings;
+    } else throw new Error('not a Blueprint file');
+    pj.id = uidStr('p');
+    if (projDialog.open) projDialog.close();
+    await createProject(pj, data.images || {});
+    flash(`Opened “${pj.name}” from the backup file.`, true);
+  } catch (err) {
+    console.error(err);
+    flash('That file isn\'t a Blueprint backup.');
+  }
+});
+
+// ---------------------------------------------------------------- export (PNG / PDF)
+onTap(document.getElementById('exportBtn'), () => openMenu(document.getElementById('exportBtn'), [
+  { label: 'PNG image of this floor', act: () => exportPNG() },
+  { label: 'PDF of this floor', hint: 'Letter, printed to scale when it fits', act: () => exportPDF([doc]) },
+  { label: 'PDF of every floor', disabled: project.floors.length < 2, act: () => exportPDF(project.floors) },
+]));
+
+/**
+ * Draw a floor into a fresh canvas. `cssScale` is drawing pixels per inch before `k` (the sharpness factor:
+ * text and lines are k times larger in pixels, like a high-resolution screen).
+ */
+function renderFloorCanvas(floor, b, cssScale, k, wCss, hCss) {
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(wCss * k); cv.height = Math.round(hCss * k);
+  const saved = { ctx, W, H, DPR, view: { ...view }, doc, tape: ui.tape };
+  ctx = cv.getContext('2d'); W = wCss; H = hCss; DPR = k;
+  view.scale = cssScale; view.cx = (b.minX + b.maxX) / 2; view.cy = (b.minY + b.maxY) / 2;
+  doc = floor; ui.tape = null; exporting = true;
+  try { draw(); } finally {
+    exporting = false;
+    ctx = saved.ctx; W = saved.W; H = saved.H; DPR = saved.DPR; Object.assign(view, saved.view); doc = saved.doc; ui.tape = saved.tape;
+    render();
+  }
+  return cv;
+}
+
+function exportBounds(floor) {
+  const b = planBounds(floor);
+  if (!b) return null;
+  const m = 24 + (prefs.showOutside ? 18 : 6);
+  return { minX: b.minX - m, minY: b.minY - m, maxX: b.maxX + m, maxY: b.maxY + m };
+}
+
+/** A tidy scale-bar length for a drawing scale: returns {inches, label, segments}. */
+function scaleBar(pxPerInch, maxPx) {
+  const opts = prefs.units === 'metric'
+    ? [[0.5, '0.5 m'], [1, '1 m'], [2, '2 m'], [5, '5 m'], [10, '10 m'], [20, '20 m']].map(([m, l]) => [m * 39.3700787, l, 5])
+    : [[24, "2'"], [60, "5'"], [120, "10'"], [240, "20'"], [600, "50'"]].map(([i, l]) => [i, l, i >= 120 ? 5 : 4]);
+  let pick = opts[0];
+  for (const o of opts) if (o[0] * pxPerInch <= maxPx) pick = o;
+  return { inches: pick[0], label: pick[1], segments: pick[2] };
+}
+
+function exportPNG() {
+  const b = exportBounds(doc);
+  if (!b) { flash('Draw something on this floor first.'); return; }
+  const w = b.maxX - b.minX, h = b.maxY - b.minY;
+  const cssScale = Math.min(1600 / w, 1200 / h, 8);
+  const k = 2;
+  const plan = renderFloorCanvas(doc, b, cssScale, k, w * cssScale, h * cssScale);
+  // header with name + totals, footer with scale bar
+  const head = 64, foot = 56;
+  const out = document.createElement('canvas');
+  out.width = plan.width; out.height = plan.height + (head + foot) * k;
+  const c = out.getContext('2d');
+  c.fillStyle = '#fff'; c.fillRect(0, 0, out.width, out.height);
+  c.drawImage(plan, 0, head * k);
+  c.scale(k, k);
+  const Wc = out.width / k;
+  c.fillStyle = '#1f2430'; c.font = '600 20px system-ui, sans-serif'; c.textBaseline = 'alphabetic';
+  c.fillText(project.name, 24, 32);
+  c.fillStyle = '#6b7280'; c.font = '14px system-ui, sans-serif';
+  c.fillText(`${doc.name} · ${formatArea(Q.totalArea(doc), prefs.units)}` + (project.floors.length > 1 ? ` · whole house ${formatArea(houseArea(), prefs.units)}` : ''), 24, 52);
+  c.textAlign = 'right';
+  c.fillText(new Date().toLocaleDateString(), Wc - 24, 32);
+  c.textAlign = 'left';
+  const y0 = head + plan.height / k + 20;
+  drawScaleBarCanvas(c, 24, y0, cssScale, Math.max(200, Wc * 0.3));
+  out.toBlob(blob => Files.download(`${Files.safeName(project.name)} - ${Files.safeName(doc.name)}.png`, blob), 'image/png');
+}
+
+function drawScaleBarCanvas(c, x, y, pxPerInch, maxPx) {
+  const sb = scaleBar(pxPerInch, maxPx);
+  const len = sb.inches * pxPerInch, seg = len / sb.segments;
+  c.strokeStyle = '#1f2430'; c.lineWidth = 1;
+  for (let i = 0; i < sb.segments; i++) {
+    c.fillStyle = i % 2 ? '#fff' : '#1f2430';
+    c.fillRect(x + i * seg, y, seg, 6); c.strokeRect(x + i * seg, y, seg, 6);
+  }
+  c.fillStyle = '#1f2430'; c.font = '12px system-ui, sans-serif';
+  c.fillText('0', x - 3, y + 22);
+  c.textAlign = 'center'; c.fillText(sb.label, x + len, y + 22); c.textAlign = 'left';
+}
+
+const ARCH_SCALES = [
+  [0.5 / 12, '1/2" = 1\'-0"'], [0.375 / 12, '3/8" = 1\'-0"'], [0.25 / 12, '1/4" = 1\'-0"'], [0.1875 / 12, '3/16" = 1\'-0"'],
+  [0.125 / 12, '1/8" = 1\'-0"'], [0.09375 / 12, '3/32" = 1\'-0"'], [0.0625 / 12, '1/16" = 1\'-0"'], [0.03125 / 12, '1/32" = 1\'-0"'],
+];
+const METRIC_SCALES = [20, 25, 50, 75, 100, 125, 200, 250, 500].map(n => [1 / n, `1:${n}`]);
+
+async function exportPDF(floors) {
+  const todo = floors.filter(f => planBounds(f));
+  if (!todo.length) { flash('Draw something first.'); return; }
+  flash('Making the PDF…', true);
+  let JsPDF;
+  try { JsPDF = await Files.jsPDF(); } catch { flash('The PDF maker could not load. Check your connection and try again.'); return; }
+  const pdf = new JsPDF({ orientation: 'landscape', unit: 'in', format: 'letter' });
+  const PW = 11, PH = 8.5, M0 = 0.5, TB = 0.75;
+  const areaW = PW - 2 * M0, areaH = PH - 2 * M0 - TB;
+  const DPI = 200;
+  todo.forEach((floor, idx) => {
+    if (idx) pdf.addPage();
+    const b = exportBounds(floor);
+    const w = b.maxX - b.minX, h = b.maxY - b.minY;
+    const scales = prefs.units === 'metric' ? METRIC_SCALES : ARCH_SCALES;
+    let f = null, label = 'Not to scale (fit to page)';
+    for (const [s, l] of scales) if (w * s <= areaW && h * s <= areaH) { f = s; label = 'Scale ' + l; break; }
+    if (!f) f = Math.min(areaW / w, areaH / h);
+    // paper inches per plan inch = f. Draw at 96 "css px" per paper inch, sharpened to the print resolution.
+    const cssScale = f * 96, k = DPI / 96;
+    const wIn = w * f, hIn = h * f;
+    const cv = renderFloorCanvas(floor, b, cssScale, k, wIn * 96, hIn * 96);
+    const x = M0 + (areaW - wIn) / 2, y = M0 + (areaH - hIn) / 2;
+    pdf.addImage(cv.toDataURL('image/png'), 'PNG', x, y, wIn, hIn, undefined, 'FAST');
+    // title block
+    const ty = PH - M0 - TB;
+    pdf.setDrawColor(200); pdf.setLineWidth(0.01); pdf.line(M0, ty + 0.08, PW - M0, ty + 0.08);
+    pdf.setTextColor(31, 36, 48); pdf.setFont('helvetica', 'bold'); pdf.setFontSize(14);
+    pdf.text(project.name, M0, ty + 0.38);
+    pdf.setFont('helvetica', 'normal'); pdf.setFontSize(10); pdf.setTextColor(90);
+    const areaTxt = `${floor.name}: ${formatArea(Q.totalArea(floor), prefs.units)}` + (project.floors.length > 1 ? `   ·   Whole house: ${formatArea(houseArea(), prefs.units)}` : '');
+    pdf.text(areaTxt.replace('²', '2'), M0, ty + 0.6);
+    pdf.text(label, PW - M0, ty + 0.38, { align: 'right' });
+    pdf.text(new Date().toLocaleDateString() + (todo.length > 1 ? `   ·   Page ${idx + 1} of ${todo.length}` : ''), PW - M0, ty + 0.6, { align: 'right' });
+    // scale bar (true to the printed scale)
+    const sb = scaleBar(f, 2.2);
+    const len = sb.inches * f, seg = len / sb.segments, bx = PW / 2 - len / 2, by = ty + 0.3;
+    pdf.setDrawColor(31, 36, 48); pdf.setLineWidth(0.008);
+    for (let i = 0; i < sb.segments; i++) {
+      if (i % 2) pdf.setFillColor(255, 255, 255); else pdf.setFillColor(31, 36, 48);
+      pdf.rect(bx + i * seg, by, seg, 0.07, 'FD');
+    }
+    pdf.setFontSize(8); pdf.setTextColor(31, 36, 48);
+    pdf.text('0', bx, by + 0.22, { align: 'center' });
+    pdf.text(sb.label, bx + len, by + 0.22, { align: 'center' });
+  });
+  const name = floors.length > 1 ? Files.safeName(project.name) : `${Files.safeName(project.name)} - ${Files.safeName(floors[0].name)}`;
+  pdf.save(`${name}.pdf`);
+}
+
 // ---------------------------------------------------------------- start
 canvas.tabIndex = 0;
-setTool('select');
-buildPanel();
-updateChrome();
-resize();
+
+async function boot() {
+  storageOK = await Store.storageAvailable();
+  let rec = null, imgRec = null;
+  if (storageOK) {
+    try {
+      const last = loadJSON('blueprint.last');
+      if (last) rec = await Store.getProject(last);
+      if (!rec) {
+        const list = (await Store.listProjects()).filter(p => !String(p.id).startsWith('img:'));
+        if (list.length) rec = await Store.getProject(list[0].id);
+      }
+      if (rec) imgRec = await Store.getProject('img:' + rec.id);
+    } catch (err) { console.error(err); }
+  }
+  if (!rec) {
+    // first visit, or a plan saved by an earlier version of Blueprint
+    const pj = newProject('My house');
+    const old = loadJSON(STORE_KEY);
+    if (old && old.doc && old.doc.vertices) {
+      const d = old.doc;
+      Object.assign(pj.floors[0], { vertices: d.vertices, walls: d.walls, rooms: d.rooms, openings: d.openings || {}, stairs: d.stairs || {}, furniture: d.furniture || {}, nextId: d.nextId });
+      if (d.settings) pj.settings = d.settings;
+      rec = { project: pj, view: old.view };
+    } else rec = { project: pj };
+  }
+  await openProjectRecord(rec, imgRec);
+  if (!storageOK) flash('This browser is blocking storage, so work won\'t be saved automatically. Use “Save a backup file”.');
+  setTool('select');
+  resize();
+  if (!rec.view) fitView();
+  saveNow();
+}
+boot();
